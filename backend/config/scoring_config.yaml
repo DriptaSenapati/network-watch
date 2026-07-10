@@ -1,0 +1,67 @@
+config_version: "v2-calibrated"
+
+weights:
+  w1_subject: 0.25
+  w2_max_contribution: 0.30
+  w3_top3_mean: 0.15
+  w4_structure: 0.30
+
+hop_decay_base: 0.6
+hard_flag_floor: 40
+decay_exempt:
+  - SANCTIONS_HOP_LE_1
+  - PATTERN_PARTICIPANT
+
+entity_signals:
+  sanctions_floor: 90
+  pep_tier1: 50
+  pep_tier2: 35
+  internal_watchlist: 30
+  adverse_media:
+    low: 10
+    medium: 15
+    high: 25
+  prior_case_base: 20
+  disposition_weights:
+    SAR_FILED: 1.0
+    ESCALATED: 0.7
+    DISMISSED: 0.1
+  fatf_grey: 15
+  fatf_black: 25
+  kyc_gap: 10
+  cash_intensity_anomaly: 15
+  unexplained_volume: 15
+  pattern_participant: 35
+
+structure:
+  pattern_weights:
+    CIRCULAR_FLOW: 70
+    STRUCTURING: 65
+    PASS_THROUGH: 55
+    MULE_FAN_IN: 55
+    CROSS_CASE: 45
+  dra_corroboration_factor: 0.5
+  dra_standalone_factor: 15
+  cap: 100
+
+case_bonuses:
+  sanctions_hop_le_1: 25
+  pep_tier1_hop_le_1: 15
+
+bands:
+  sar_min: 65
+  edd_min: 40
+
+overrides:
+  - MIN_EDD_SANCTIONS_HOP1
+  - MIN_EDD_PEP_TIER1_HOP1
+
+prior_case_lookback_months: 12
+history_lookback_months: 6
+hop2_expansion_threshold: 50
+
+# Network construction: a non-Tier-1 counterparty collapses into the case's "routine
+# low-value" supernode once it has transacted with the subject at least this many
+# times in the lookback window (recurring small merchants create visual clutter;
+# one-off/low-frequency counterparties don't, so they stay individually visible).
+supernode_min_txn_count: 3
