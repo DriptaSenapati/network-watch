@@ -43,7 +43,7 @@ from datetime import date, datetime, timezone
 from typing import Optional
 
 from backend.config import ScoringConfig
-from backend.models.base import Alert, Case, Customer, Transaction
+from backend.models.base import Alert, Case, CorrespondentTransaction, Customer, Transaction
 from backend.models.canonical_entity import CanonicalEntity
 from backend.models.enrichment import CounterpartyEnrichment
 from backend.models.graph import GraphEdge, GraphNode
@@ -130,6 +130,94 @@ def compute_prior_case_contribution(months_old: float, disposition_weight: float
     return config.entity_signals.prior_case_base * disposition_weight * decay
 
 
+def _watchlist_flags_for(e_enrichment: Optional[CounterpartyEnrichment]) -> list[str]:
+    flags: list[str] = []
+    if e_enrichment:
+        if e_enrichment.sanctions_flag:
+            flags.append("SANCTIONS")
+        if e_enrichment.pep_flag:
+            flags.append(f"PEP_TIER{e_enrichment.pep_tier}")
+        if e_enrichment.internal_watchlist_flag:
+            flags.append("INTERNAL_WATCHLIST")
+    return flags
+
+
+def _get_or_create_entity_node(
+    eid: str,
+    case_id: str,
+    default_hop: int,
+    entities_by_id: dict[str, CanonicalEntity],
+    enrichment: dict[str, CounterpartyEnrichment],
+    pattern_participant_ids: set[str],
+    nodes: list[GraphNode],
+    nodes_by_entity_id: dict[str, GraphNode],
+    now: datetime,
+) -> GraphNode:
+    """Reuses any node already registered for this canonical_entity_id (at whatever
+    hop it's already at) — this is what makes a correspondent-revealed party collapse
+    onto its existing hop-1 node instead of duplicating it. Only creates a new node
+    when the entity has no node anywhere in the graph yet."""
+    existing = nodes_by_entity_id.get(eid)
+    if existing is not None:
+        return existing
+    entity = entities_by_id.get(eid)
+    node = GraphNode(
+        node_id=f"NODE-{case_id}-{eid}", case_id=case_id, entity_type="COUNTERPARTY",
+        canonical_entity_id=eid, label=entity.canonical_name if entity else eid,
+        hop=default_hop, visibility_tier=1, is_supernode=False,
+        watchlist_flags=_watchlist_flags_for(enrichment.get(eid)),
+        pattern_participant=eid in pattern_participant_ids, created_at=now,
+    )
+    nodes.append(node)
+    nodes_by_entity_id[eid] = node
+    return node
+
+
+def add_correspondent_legs(
+    case_id: str,
+    transactions: list[Transaction],
+    correspondent_legs: list[CorrespondentTransaction],
+    correspondent_party_to_entity: dict[str, str],
+    entities_by_id: dict[str, CanonicalEntity],
+    enrichment: dict[str, CounterpartyEnrichment],
+    pattern_participant_ids: set[str],
+    nodes: list[GraphNode],
+    nodes_by_entity_id: dict[str, GraphNode],
+    now: datetime,
+) -> list[GraphEdge]:
+    """For every transaction flagged has_correspondent_leg, add one CORRESPONDENT_LEG
+    edge revealing the true originator->beneficiary flow of its correspondent/cover
+    leg — a party HSBC would not otherwise see as an ordinary transaction counterparty.
+    Both endpoints reuse an existing node for that canonical_entity_id wherever
+    possible (see _get_or_create_entity_node); a genuinely new party gets hop =
+    originator's hop + 1, since it's only reachable via an indirect channel.
+    """
+    edges: list[GraphEdge] = []
+    flagged_txn_ids = {t.transaction_id for t in transactions if t.has_correspondent_leg}
+    for leg in correspondent_legs:
+        if leg.source_transaction_id not in flagged_txn_ids:
+            continue
+        origin_eid = correspondent_party_to_entity.get(f"{leg.correspondent_txn_id}:ORIGINATOR")
+        benef_eid = correspondent_party_to_entity.get(f"{leg.correspondent_txn_id}:BENEFICIARY")
+        if not origin_eid or not benef_eid:
+            continue  # entity consolidation couldn't resolve one side — skip rather than guess
+
+        origin_node = _get_or_create_entity_node(
+            origin_eid, case_id, 1, entities_by_id, enrichment, pattern_participant_ids, nodes, nodes_by_entity_id, now,
+        )
+        benef_node = _get_or_create_entity_node(
+            benef_eid, case_id, origin_node.hop + 1, entities_by_id, enrichment, pattern_participant_ids,
+            nodes, nodes_by_entity_id, now,
+        )
+        edges.append(GraphEdge(
+            edge_id=f"EDGE-{case_id}-{leg.correspondent_txn_id}",
+            case_id=case_id, source_node_id=origin_node.node_id, target_node_id=benef_node.node_id,
+            edge_kind="CORRESPONDENT_LEG", txn_count=0, total_amount_usd=leg.amount_usd,
+            correspondent_txn_ids=[leg.correspondent_txn_id], created_at=now,
+        ))
+    return edges
+
+
 def build_prior_case_links(
     case: Case,
     subject_node_id: str,
@@ -199,6 +287,8 @@ def build_network(
     subject_prior_case_rows: Optional[list[Case]] = None,
     network_level_prior_links: Optional[list[tuple[Case, str]]] = None,
     expand_entity_ids: Optional[set[str]] = None,
+    correspondent_legs: Optional[list[CorrespondentTransaction]] = None,
+    correspondent_party_to_entity: Optional[dict[str, str]] = None,
     now: Optional[datetime] = None,
 ) -> tuple[list[GraphNode], list[GraphEdge]]:
     now = now or datetime.now(timezone.utc)
@@ -207,6 +297,8 @@ def build_network(
     subject_prior_case_rows = subject_prior_case_rows or []
     network_level_prior_links = network_level_prior_links or []
     expand_entity_ids = expand_entity_ids or set()
+    correspondent_legs = correspondent_legs or []
+    correspondent_party_to_entity = correspondent_party_to_entity or {}
 
     entities_by_id = {e.canonical_entity_id: e for e in entities}
     alerted_txn_ids = {a.transaction_id for a in alerts}
@@ -215,6 +307,10 @@ def build_network(
 
     nodes: list[GraphNode] = []
     edges: list[GraphEdge] = []
+    # canonical_entity_id -> its node, for every entity that gets an individual node
+    # (tier-1 or tier-2-individual, never a supernode-collapsed one) — lets
+    # add_correspondent_legs reuse an existing node instead of duplicating it.
+    nodes_by_entity_id: dict[str, GraphNode] = {}
 
     subject_node_id = f"NODE-{case.case_id}-SUBJECT"
     nodes.append(GraphNode(
@@ -245,12 +341,14 @@ def build_network(
                 entity_node_watchlist_flags.append("INTERNAL_WATCHLIST")
 
         if is_tier1:
-            nodes.append(GraphNode(
+            tier1_node = GraphNode(
                 node_id=node_id, case_id=case.case_id, entity_type="COUNTERPARTY",
                 canonical_entity_id=eid, label=entity.canonical_name, hop=1, visibility_tier=1,
                 is_supernode=False, watchlist_flags=entity_node_watchlist_flags,
                 pattern_participant=is_pattern_participant, created_at=now,
-            ))
+            )
+            nodes.append(tier1_node)
+            nodes_by_entity_id[eid] = tier1_node
             edges.append(_aggregate_edge(
                 f"EDGE-{case.case_id}-{subject_node_id}-{node_id}", case.case_id,
                 subject_node_id, node_id, entity_txns, now,
@@ -282,11 +380,13 @@ def build_network(
         elif len(entity_txns) >= config.supernode_min_txn_count:
             supernode_txns.extend(entity_txns)
         else:
-            nodes.append(GraphNode(
+            tier2_node = GraphNode(
                 node_id=node_id, case_id=case.case_id, entity_type="COUNTERPARTY",
                 canonical_entity_id=eid, label=entity.canonical_name, hop=1, visibility_tier=2,
                 is_supernode=False, created_at=now,
-            ))
+            )
+            nodes.append(tier2_node)
+            nodes_by_entity_id[eid] = tier2_node
             edges.append(_aggregate_edge(
                 f"EDGE-{case.case_id}-{subject_node_id}-{node_id}", case.case_id,
                 subject_node_id, node_id, entity_txns, now,
@@ -308,6 +408,11 @@ def build_network(
             f"EDGE-{case.case_id}-{subject_node_id}-{supernode_id}", case.case_id,
             subject_node_id, supernode_id, supernode_txns, now,
         ))
+
+    edges.extend(add_correspondent_legs(
+        case.case_id, transactions, correspondent_legs, correspondent_party_to_entity,
+        entities_by_id, enrichment, pattern_participant_ids, nodes, nodes_by_entity_id, now,
+    ))
 
     prior_nodes, prior_edges, _ = build_prior_case_links(
         case, subject_node_id, subject_prior_case_rows, network_level_prior_links, config, now,

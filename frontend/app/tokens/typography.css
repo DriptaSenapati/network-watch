@@ -1,0 +1,46 @@
+/* ============================================================
+   Network Watch — Typography Tokens
+   Inter is loaded via next/font/google in app/layout.tsx (not @font-face here) —
+   this file only defines the scale/weight/tracking tokens built on top of it.
+   ============================================================ */
+
+:root {
+  --font-mono: 'SFMono-Regular', ui-monospace, Consolas, 'Liberation Mono', monospace;
+
+  /* Tabular figures — always on for numeric contexts */
+  --num-tabular: 'tnum' 1, 'lnum' 1;
+
+  /* Weights */
+  --weight-regular: 400;
+  --weight-medium: 500;
+  --weight-semibold: 600;
+  --weight-bold: 700;
+
+  /* Type scale (desktop-first, 1440px canvas) */
+  --text-2xs: 11px;
+  --text-xs: 12px;
+  --text-sm: 13px;
+  --text-base: 14px;
+  --text-md: 15px;
+  --text-lg: 17px;
+  --text-xl: 20px;
+  --text-2xl: 24px;
+  --text-3xl: 32px;
+  --text-4xl: 44px;
+
+  --leading-tight: 1.2;
+  --leading-normal: 1.45;
+  --leading-relaxed: 1.6;
+
+  --tracking-tight: -0.01em;
+  --tracking-wide: 0.03em;
+  --tracking-widest: 0.08em;
+}
+
+body, .nw-font-ui {
+  font-feature-settings: var(--num-tabular);
+}
+.nw-mono, .nw-tabular {
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: var(--num-tabular);
+}

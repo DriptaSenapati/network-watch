@@ -14,8 +14,9 @@ See `CLAUDE.md` for the full architecture and data model.
 ## Prerequisites
 
 - Python 3.11+ (developed against 3.14)
-- A MongoDB instance — local `mongod`, a local Docker container, or a hosted cluster
-  (e.g. MongoDB Atlas free tier)
+- No database service to install or connect to — the backend stores everything in a
+  local SQLite file that it creates and seeds itself on first run. This matters when
+  running inside a network that can't reach a hosted database.
 - An OpenAI API key (optional — the AI recommendation and copilot narratives fall
   back to a deterministic template if unset, so the pipeline runs fully without one)
 
@@ -45,23 +46,28 @@ See `CLAUDE.md` for the full architecture and data model.
    ```
 
    ```
-   MONGODB_URI=mongodb://localhost:27017      # or your Atlas/hosted connection string
-   MONGODB_DB_NAME=network_watch
+   SQLITE_DB_PATH=network_watch.db            # optional — this is the default
    OPENAI_API_KEY=                            # optional
    ```
 
    `.env` is gitignored — never commit real credentials.
 
-4. **Seed the database** from the Excel fixtures in `data/`:
+4. **Seed the database (optional).** You don't need to do this by hand — the app
+   creates `network_watch.db` and seeds it from `data/*.xlsx` automatically the first
+   time it runs (see "Running the pipeline" below). To seed explicitly anyway (e.g. to
+   pre-warm it, or to re-seed after wiping the file):
 
    ```bash
    python -m backend.seed
    # or: make seed
    ```
 
-   This is idempotent (upserts on primary key), so it's safe to re-run.
+   This is idempotent (upserts on primary key), so it's safe to re-run at any time.
 
 ## Running the pipeline
+
+Both options below auto-create and auto-seed `network_watch.db` on first use if it
+doesn't already exist (or exists but is empty) — there's nothing to provision first.
 
 The repo ships two seeded demo cases built to exercise opposite ends of the
 SAR/EDD/Dismiss range:
@@ -120,21 +126,25 @@ make calibrate      # the two seeded demo cases only — prints the live compute
                      # hardcoded score)
 ```
 
-Both require a live MongoDB connection configured via `.env`.
+Both run against the local SQLite datastore, auto-created and auto-seeded on first
+use — no setup required beyond having `data/*.xlsx` present.
 
 ## Project layout
 
 ```
 backend/
 ├── main.py               # FastAPI routes (thin wiring only)
-├── seed.py                # Excel -> MongoDB seeding
+├── seed.py                # Excel -> SQLite seeding
 ├── config/                # scoring_config.yaml + loader
 ├── models/                 # shared Pydantic schemas
-├── datastore/               # the only place that imports pymongo
+├── datastore/               # the only place that imports sqlite3
 ├── modules/                  # pure business logic, one folder per pipeline stage
 ├── pipeline_graph/            # the LangGraph StateGraph that runs the pipeline
 ├── copilot/                    # separate LangGraph for investigator Q&A
 └── tests/                       # calibration + per-module integration tests
 
 data/                       # seed Excel files (CUSTOMERS, TRANSACTIONS, CASES, ALERTS)
+
+frontend/                   # Next.js investigator UI — reads the same network_watch.db
+                             # via Prisma; see frontend/README.md for setup
 ```

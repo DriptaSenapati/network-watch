@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from langgraph.graph import END, StateGraph
 
+from backend.datastore.client import ensure_database_ready
 from backend.models.pipeline_state import PipelineState
 from backend.pipeline_graph import nodes
 from backend.pipeline_graph.audit_hook import with_audit
@@ -55,11 +56,16 @@ def build_pipeline_graph():
 
 
 def run_pipeline(case_id: str) -> PipelineState:
+    # Self-heals the local datastore when the pipeline is invoked directly
+    # (bypassing the API's startup hook) — e.g. a one-off script or a fresh
+    # checkout where no one has run `make seed` yet.
+    ensure_database_ready()
     compiled = build_pipeline_graph()
     initial_state: PipelineState = {
         "case_id": case_id,
         "customer_id": "",
         "transactions": [],
+        "correspondent_transactions": [],
         "canonical_entities": [],
         "enrichment": {},
         "patterns": [],

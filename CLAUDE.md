@@ -28,23 +28,39 @@ history by hand. This is slow and inconsistent.
 
 ## Architecture Overview
 
-- **Database: MongoDB.** All collections — both the base reference data and the
-  runtime-populated pipeline outputs — live in MongoDB. Python code must create these
-  collections from the schemas below and seed the four base collections from the Excel
-  files in `data/`.
-- **Excel is the seed source, not the runtime source of truth.** Once seeded into
-  MongoDB, all reads/writes during pipeline execution go through MongoDB — the Excel
-  files are not re-read at request time.
+- **Database: local SQLite file, not a hosted service.** This runs inside a bank
+  network that cannot reach an external database, so there is no MongoDB, no Docker,
+  no network dependency for storage — just a single `.db` file on disk
+  (`SQLITE_DB_PATH` in `.env`, default `network_watch.db` in the project root). All
+  collections — both the base reference data and the runtime-populated pipeline
+  outputs — live in this one file. Each logical "collection" named throughout this
+  document is implemented as one SQLite table storing a JSON document per row (a
+  `data` column) plus a handful of indexed lookup columns for that collection's own
+  query patterns (see `backend/datastore/client.py`'s `COLLECTIONS` map) — this keeps
+  every schema below accurate as a *document* shape, just persisted on SQLite instead
+  of Mongo.
+- **Self-bootstrapping is a hard requirement, not a nice-to-have.** There is no
+  separate infra setup step to hand-wave: on first run, if the `.db` file doesn't
+  exist, the code creates it and the full schema, then seeds the four base collections
+  from `data/*.xlsx`. If the file already exists but is empty (e.g. a fresh clone with
+  an empty file, or someone wiped the base tables), the code detects that and seeds it
+  too. This runs automatically both from the FastAPI startup hook (`make run` / API
+  entrypoint) and from `run_pipeline()` itself (direct/script invocation) — see
+  `backend/datastore/client.py::ensure_database_ready()`. Nobody should ever need to
+  remember a manual provisioning step before the app works.
+- **Excel is the seed source, not the runtime source of truth.** Once seeded into the
+  SQLite datastore, all reads/writes during pipeline execution go through it — the
+  Excel files are not re-read at request time.
 - **`data/` folder** in the project root holds the source Excel files:
   - `data/CUSTOMERS.xlsx`
   - `data/TRANSACTIONS.xlsx`
   - `data/CASES.xlsx`
   - `data/ALERTS.xlsx`
-- A seeding script (`backend/seed.py` or equivalent) reads each Excel file with
-  `pandas`/`openpyxl` and inserts one MongoDB document per row into the matching
-  collection (lower-cased table name: `customers`, `transactions`, `cases`, `alerts`).
-  Run this once at project setup; re-running should be idempotent (upsert on primary
-  key, not blind insert).
+- A seeding script (`backend/seed.py`) reads each Excel file with `pandas`/`openpyxl`
+  and inserts one document (row) per matching collection/table (lower-cased table
+  name: `customers`, `transactions`, `cases`, `alerts`). Idempotent — upsert on
+  primary key, not blind insert — so it's safe to run again after fixing a data issue,
+  and safe to be invoked automatically by `ensure_database_ready()`.
 - **Data hygiene on load:**
   - Coerce boolean-like Excel values (`TRUE`/`FALSE`, `Y`/`N`, `Yes`/`No`, `1`/`0`) to
     Python `bool` explicitly — raise on unrecognized values rather than defaulting silently.
@@ -116,11 +132,11 @@ class PipelineState(TypedDict):
 ```
 
 Each node reads only the state keys it needs and writes only the keys it owns — same
-discipline as the MongoDB collection ownership rule (module boundaries in, module
-boundaries out). A node's actual persistence side-effect (writing to
-`counterparty_enrichment`, `patterns`, etc.) still goes through
-`datastore/repository.py` — the LangGraph state is the in-memory working data passed
-node-to-node during one pipeline run, not a replacement for MongoDB as the durable store.
+discipline as the collection ownership rule (module boundaries in, module boundaries
+out). A node's actual persistence side-effect (writing to `counterparty_enrichment`,
+`patterns`, etc.) still goes through `datastore/repository.py` — the LangGraph state is
+the in-memory working data passed node-to-node during one pipeline run, not a
+replacement for the SQLite datastore as the durable store.
 
 ### Graph structure
 
@@ -165,7 +181,7 @@ reasons specific to this pipeline:
 
 The conversational copilot does **not** extend or re-enter the pipeline graph above.
 It's invoked separately, per investigator query, and reads from the already-persisted
-MongoDB collections (`network_graph_nodes`, `case_network_summary`,
+collections (`network_graph_nodes`, `case_network_summary`,
 `ai_recommendations`, etc.) that the pipeline graph wrote. Keep these as two distinct
 `StateGraph` definitions in code — conflating them would mean every investigator
 question re-runs entity consolidation and scoring, which is both wasteful and wrong
@@ -177,7 +193,7 @@ question re-runs entity consolidation and scoring, which is both wasteful and wr
 ```
 backend/
 ├── main.py                      # thin wiring layer — no business logic here, just routes/entrypoint
-├── seed.py                      # reads data/*.xlsx, writes the 4 base MongoDB collections
+├── seed.py                      # reads data/*.xlsx, writes the 4 base collections
 ├── config/
 │   └── scoring_config.yaml      # all scoring weights, floors, decay factors, bands — see Scoring Engine section
 ├── models/                      # shared Pydantic v2 schemas — the single source of truth
@@ -187,8 +203,8 @@ backend/
 │   ├── pattern.py                # PatternRecord
 │   ├── scoring.py                # ScoreBreakdown
 │   └── pipeline_state.py         # PipelineState — the shared state object passed between graph nodes
-├── datastore/                   # ONLY place allowed to import pymongo
-│   ├── client.py                 # MongoDB connection/session
+├── datastore/                   # ONLY place allowed to import sqlite3
+│   ├── client.py                 # SQLite connection singleton, schema, self-bootstrap
 │   └── repository.py             # typed get/set per collection, used by every module
 ├── modules/                     # pure business logic — no LangGraph imports here
 │   ├── case_ingestion/
@@ -217,9 +233,9 @@ data/                             # source Excel files — read once, at seed ti
 └── ALERTS.xlsx
 ```
 
-**Rule:** no module accesses `pymongo` directly outside `backend/datastore/`. All reads
-and writes go through that interface, so the collection layer can change without
-touching business logic.
+**Rule:** no module accesses `sqlite3` directly outside `backend/datastore/`. All reads
+and writes go through that interface, so the storage layer can change without touching
+business logic.
 
 ### Shared contracts & dependency-impact protocol
 
@@ -228,8 +244,8 @@ Six people will be touching this codebase semi-independently. To stop schema dri
 - Every shared model lives in `backend/models/` — `CanonicalEntity`, `GraphNode`,
   `GraphEdge`, `PatternRecord`, `ScoreBreakdown`, plus one model per base collection.
   Every module imports from here. Nobody forks a local copy of a shared model.
-- **Before modifying any shared function signature, Pydantic model, or MongoDB
-  collection schema, grep the codebase for every consumer of it and update them in the
+- **Before modifying any shared function signature, Pydantic model, or collection
+  schema, grep the codebase for every consumer of it and update them in the
   same change.** This is the single biggest defense against integration-day breakage
   across a part-time team.
 - Give each module an explicit "Downstream impact" note listing which other modules
@@ -356,7 +372,8 @@ hop2_expansion_threshold: 50
 ### Acceptance criteria for the two seeded cases
 
 **The composite score is never hardcoded anywhere — it is always the live output of
-running the Scoring Engine formulas above against whatever is in MongoDB at the time.**
+running the Scoring Engine formulas above against whatever is in the local datastore
+at the time.**
 Thresholds (`sar_min: 65`, `edd_min: 40`) live only in `scoring_config.yaml`. Nothing
 in this file, in tests, or in seed data should assert a specific composite number
 (e.g. "77.50") as an expected value — that number is only ever correct for one exact
@@ -373,7 +390,7 @@ that intent from the data alone — not from anything told to it about the case.
 | CASE-2026-00440 (C010) | The engine correctly clearing noise instead of over-flagging | **DISMISS** | Single regulated, verified counterparty (probate solicitor); Tier-1 nodes ≤ 5; one supernode collapsing 240 routine low-value transactions ($61,300 aggregate); zero patterns; zero watchlist hits |
 
 **Test as behavior, not arithmetic:**
-1. Run the full pipeline end-to-end on the seeded MongoDB data for both cases.
+1. Run the full pipeline end-to-end on the seeded data for both cases.
 2. Assert the resulting `investigator_decision`/band matches the table above (SAR / Dismiss).
 3. Assert the structural facts hold (cycle exists and is DRA-corroborated for C002;
    supernode `member_count == 240` for C010; entity consolidation collapsed the two

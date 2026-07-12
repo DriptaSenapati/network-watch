@@ -83,7 +83,9 @@ class AIRecommendation(BaseModel):
     recommendation_id: str
     case_id: str
     decision: str  # SAR / EDD / Dismiss
-    confidence: float
+    confidence: float  # 0-1 fraction (see ai_recommendation/recommend.py::compute_confidence,
+    # clamped 0.50-0.99) — NOT 0-100. Frontend scales to a percentage at display time
+    # (RiskBadge.tsx does confidence * 100); never store a pre-scaled value here.
     narrative: str
     model_used: str
     cites_score_breakdown: bool

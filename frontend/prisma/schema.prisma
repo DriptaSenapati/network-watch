@@ -1,0 +1,417 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../generated/prisma"
+}
+
+datasource db {
+  provider = "sqlite"
+}
+
+model ai_recommendations {
+  recommendation_id     String  @id
+  case_id               String?
+  decision              String?
+  confidence            Float?
+  narrative             String?
+  model_used            String?
+  cites_score_breakdown Int?
+  created_at            String?
+
+  @@index([case_id], map: "idx_ai_recommendations_case_id")
+}
+
+model alerts {
+  alert_id             String  @id
+  case_id              String?
+  customer_id          String?
+  transaction_id       String?
+  alert_type           String?
+  alert_source         String?
+  alert_status         String?
+  alert_score          Int?
+  alert_date           String?
+  alert_narrative      String?
+  transaction_amount   Float?
+  transaction_currency String?
+  transaction_date     String?
+  counterparty_name    String?
+  counterparty_country String?
+  rule_id              String?
+  rule_description     String?
+  created_at           String?
+
+  @@index([case_id], map: "idx_alerts_case_id")
+}
+
+model audit_trail {
+  audit_id          String  @id
+  case_id           String?
+  node_name         String?
+  input_state_keys  String?
+  output_state_keys String?
+  details           String?
+  timestamp         String?
+
+  @@index([case_id], map: "idx_audit_trail_case_id")
+}
+
+model canonical_entities {
+  canonical_entity_id         String  @id
+  canonical_name              String?
+  entity_type                 String?
+  is_hsbc_customer            Int?
+  hsbc_customer_id            String?
+  raw_name_variants           String?
+  known_bank_bics             String?
+  known_account_countries     String?
+  known_account_number_last4s String?
+  match_confidence            Float?
+  first_seen_date             String?
+  last_seen_date              String?
+  created_at                  String?
+  last_updated_at             String?
+}
+
+model case_network_summary {
+  case_id               String  @id
+  composite_score       Float?
+  band                  String?
+  watchlist_hit_count   Int?
+  circular_flow_flag    Int?
+  structuring_flag      Int?
+  pass_through_flag     Int?
+  mule_fan_in_flag      Int?
+  cross_case_flag       Int?
+  tier1_node_count      Int?
+  tier2_supernode_count Int?
+  prior_case_link_count Int?
+  score_breakdown       String?
+  computed_at           String?
+}
+
+model cases {
+  case_id                  String  @id
+  customer_id              String?
+  case_reference           String?
+  case_type                String?
+  case_subtype             String?
+  case_source              String?
+  case_priority            String?
+  case_jurisdiction        String?
+  case_open_date           String?
+  case_due_date            String?
+  case_close_date          String?
+  case_duration_days       Int?
+  sla_breached_flag        Int?
+  dra_trigger_score        Int?
+  dra_trigger_score_band   String?
+  dra_trigger_date         String?
+  dra_model_version        String?
+  dra_lookback_days        Int?
+  dra_previous_score       Int?
+  dra_score_delta          Int?
+  dra_primary_driver       String?
+  total_alerts             Int?
+  review_period_start      String?
+  review_period_end        String?
+  assigned_investigator_id String?
+  assigned_team            String?
+  assigned_date            String?
+  escalated_flag           Int?
+  case_status              String?
+  investigator_decision    String?
+  case_disposition         String?
+  sar_reference_number     String?
+  customer_lifetime_cases  Int?
+  customer_lifetime_sars   Int?
+  previous_case_id         String?
+  created_at               String?
+  last_updated_at          String?
+
+  @@index([customer_id], map: "idx_cases_customer_id")
+}
+
+model correspondent_transactions {
+  correspondent_txn_id            String  @id
+  source_transaction_id           String?
+  pattern_id                      String?
+  swift_uetr                      String?
+  originator_name                 String?
+  originator_account_number       String?
+  originator_bank_bic             String?
+  originator_bank_name            String?
+  originator_bank_country         String?
+  originator_canonical_entity_id  String?
+  beneficiary_name                String?
+  beneficiary_account_number      String?
+  beneficiary_bank_bic            String?
+  beneficiary_bank_name           String?
+  beneficiary_bank_country        String?
+  beneficiary_canonical_entity_id String?
+  transaction_date                String?
+  transaction_amount              Float?
+  transaction_currency            String?
+  amount_usd                      Float?
+  swift_message_type              String?
+  transaction_narrative           String?
+  visibility_reason               String?
+  belongs_to_pattern              Int?
+  created_at                      String?
+
+  @@index([pattern_id], map: "idx_correspondent_transactions_pattern_id")
+  @@index([source_transaction_id], map: "idx_correspondent_transactions_source_transaction_id")
+}
+
+model counterparty_enrichment {
+  canonical_entity_id     String  @id
+  is_hsbc_customer        Int?
+  hsbc_customer_id        String?
+  sanctions_flag          Int?
+  sanctions_details       String?
+  pep_flag                Int?
+  pep_tier                Int?
+  pep_details             String?
+  adverse_media_flag      Int?
+  adverse_media_severity  String?
+  internal_watchlist_flag Int?
+  fatf_country_flag       String?
+  kyc_status              String?
+  kyc_gap_flag            Int?
+  screened_at             String?
+}
+
+model customers {
+  customer_id                        String  @id
+  full_name                          String?
+  customer_type                      String?
+  date_of_birth                      String?
+  gender                             String?
+  nationality                        String?
+  national_id_type                   String?
+  national_id_number                 String?
+  country_of_residence               String?
+  city_of_residence                  String?
+  residential_address                String?
+  occupation                         String?
+  employer_name                      String?
+  annual_income_usd                  Float?
+  source_of_wealth                   String?
+  customer_segment                   String?
+  onboarding_date                    String?
+  onboarding_channel                 String?
+  relationship_manager_id            String?
+  kyc_status                         String?
+  kyc_review_date                    String?
+  kyc_next_due_date                  String?
+  kyc_completeness_score             Float?
+  customer_risk_rating               String?
+  risk_rating_date                   String?
+  pep_flag                           Int?
+  pep_category                       String?
+  pep_position                       String?
+  pep_country                        String?
+  sanctions_flag                     Int?
+  adverse_media_flag                 Int?
+  adverse_media_summary              String?
+  internal_watchlist_flag            Int?
+  account_open_date                  String?
+  account_status                     String?
+  relation_start_date                String?
+  relationship_status                String?
+  relationship_end_date              String?
+  relationship_exit_date             String?
+  relationship_exit_reason           String?
+  created_at                         String?
+  last_updated_at                    String?
+  registration_number                String?
+  date_of_incorporation              String?
+  country_of_incorporation           String?
+  legal_entity_type                  String?
+  registered_address                 String?
+  registered_address_country         String?
+  registered_address_type            String?
+  operating_address                  String?
+  operating_address_country          String?
+  address_mismatch_flag              Int?
+  industry_code                      String?
+  industry_code_type                 String?
+  business_description               String?
+  business_commenced_date            String?
+  annual_turnover_usd                Float?
+  number_of_employees                Int?
+  website                            String?
+  number_of_directors                Int?
+  director_names                     String?
+  number_of_shareholders             Int?
+  shareholder_names_and_pct          String?
+  ownership_structure_type           String?
+  ownership_transparency_flag        Int?
+  shell_company_flag                 Int?
+  shell_company_score                Float?
+  shell_reason_no_employees          Int?
+  shell_reason_virtual_office        Int?
+  shell_reason_no_verifiable_revenue Int?
+  shell_reason_newly_incorporated    Int?
+  shell_reason_secrecy_jurisdiction  Int?
+  shell_reason_no_online_presence    Int?
+  regulated_entity_flag              Int?
+  regulator_name                     String?
+  license_number                     String?
+  regulatory_sanction_flag           Int?
+  regulatory_sanction_detail         String?
+}
+
+model network_graph_edges {
+  edge_id               String  @id
+  case_id               String?
+  source_node_id        String?
+  target_node_id        String?
+  edge_kind             String?
+  txn_count             Int?
+  total_amount_usd      Float?
+  transaction_ids       String?
+  correspondent_txn_ids String?
+  created_at            String?
+
+  @@index([case_id], map: "idx_network_graph_edges_case_id")
+}
+
+model network_graph_nodes {
+  node_id                        String  @id
+  case_id                        String?
+  entity_type                    String?
+  canonical_entity_id            String?
+  prior_case_id                  String?
+  label                          String?
+  hop                            Int?
+  visibility_tier                Int?
+  is_supernode                   Int?
+  supernode_member_count         Int?
+  supernode_aggregate_amount_usd Float?
+  risk_score                     Float?
+  watchlist_flags                String?
+  pattern_participant            Int?
+  created_at                     String?
+
+  @@index([case_id], map: "idx_network_graph_nodes_case_id")
+}
+
+model pattern_transaction_bridge {
+  bridge_id      String  @id
+  pattern_id     String?
+  transaction_id String?
+  role           String?
+  sequence_order Int?
+  leg_kind       String?
+
+  @@index([pattern_id], map: "idx_pattern_transaction_bridge_pattern_id")
+}
+
+model patterns {
+  pattern_id                       String  @id
+  case_id                          String?
+  pattern_type                     String?
+  pattern_weight                   Float?
+  participant_canonical_entity_ids String?
+  participant_node_ids             String?
+  transaction_ids                  String?
+  correspondent_txn_ids            String?
+  description                      String?
+  dra_corroborated                 Int?
+  dra_alert_ids                    String?
+  dra_score                        Float?
+  detected_at                      String?
+
+  @@index([case_id], map: "idx_patterns_case_id")
+}
+
+model sar_filings {
+  sar_filing_id                   String  @id
+  case_id                         String?
+  filing_status                   String?
+  narrative                       String?
+  supporting_transaction_ids      String?
+  supporting_canonical_entity_ids String?
+  jurisdiction                    String?
+  regulator                       String?
+  created_at                      String?
+
+  @@index([case_id], map: "idx_sar_filings_case_id")
+}
+
+model transactions {
+  transaction_id               String  @id
+  customer_id                  String?
+  transaction_date             String?
+  transaction_time             String?
+  value_date                   String?
+  transaction_type             String?
+  transaction_channel          String?
+  debit_credit_indicator       String?
+  transaction_status           String?
+  transaction_amount           Float?
+  transaction_currency         String?
+  amount_usd                   Float?
+  exchange_rate                Float?
+  exchange_rate_date           String?
+  charges_amount               Float?
+  charges_currency             String?
+  cpy_name                     String?
+  cpy_account_number           String?
+  cpy_bank_bic                 String?
+  cpy_bank_name                String?
+  cpy_bank_country             String?
+  cpy_account_country          String?
+  cpy_is_hsbc_customer         Int?
+  cpy_hsbc_customer_id         String?
+  originating_country          String?
+  destination_country          String?
+  intermediary_bank_bic        String?
+  intermediary_bank_name       String?
+  intermediary_bank_country    String?
+  payment_route                String?
+  transaction_reference        String?
+  transaction_narrative        String?
+  narrative_language           String?
+  narrative_risk_keywords      String?
+  high_value_flag              Int?
+  round_number_flag            Int?
+  high_risk_country_flag       Int?
+  fatf_blacklist_country_flag  Int?
+  fatf_greylist_country_flag   Int?
+  new_counterparty_flag        Int?
+  unusual_channel_flag         Int?
+  unusual_time_flag            Int?
+  cash_transaction_flag        Int?
+  threshold_proximity_flag     Int?
+  rejected_flag                Int?
+  rejection_reason             String?
+  swift_message_type           String?
+  swift_uetr                   String?
+  swift_sender_bic             String?
+  swift_receiver_bic           String?
+  ordering_institution         String?
+  ultimate_beneficiary         String?
+  ultimate_beneficiary_country String?
+  cash_transaction_type        String?
+  cash_branch_id               String?
+  cash_branch_city             String?
+  cash_depositor_name          String?
+  cash_depositor_id_type       String?
+  cash_depositor_id_number     String?
+  internal_from_account        String?
+  internal_to_account          String?
+  internal_from_customer_id    String?
+  internal_to_customer_id      String?
+  belongs_to_pattern           Int?
+  pattern_count                Int?
+  ingestion_timestamp          String?
+  source_system                String?
+  created_at                   String?
+  last_updated_at              String?
+  has_correspondent_leg        Int?
+
+  @@index([transaction_date], map: "idx_transactions_transaction_date")
+  @@index([cpy_name], map: "idx_transactions_cpy_name")
+  @@index([customer_id], map: "idx_transactions_customer_id")
+}

@@ -1,4 +1,4 @@
-"""Pydantic models mirroring the 4 base MongoDB collections seeded from data/*.xlsx.
+"""Pydantic models mirroring the 5 base collections seeded from data/*.xlsx.
 
 Field names, types, and nullability follow CLAUDE.md's schema tables exactly.
 Every module imports these — do not fork local copies.
@@ -121,6 +121,52 @@ class Transaction(BaseModel):
     source_system: str
     created_at: datetime
     last_updated_at: datetime
+    # True when a matching row exists in `correspondent_transactions` carrying the
+    # TRUE originator/beneficiary of this leg (only known via SWIFT gpi cover-payment
+    # tracking, not visible on this row's own cpy_* fields) — see CorrespondentTransaction.
+    has_correspondent_leg: bool
+
+
+class CorrespondentTransaction(BaseModel):
+    """Populates the `correspondent_transactions` base collection (5th, seeded from
+    CORRESPONDENT_TRANSACTIONS.xlsx). One row per transaction flagged
+    has_correspondent_leg=True on the `transactions` collection, revealing the true
+    originator/beneficiary of a correspondent/cover payment leg that HSBC does not see
+    as an ordinary transaction row (the intermediate party is typically not an HSBC
+    customer).
+
+    originator_canonical_entity_id / beneficiary_canonical_entity_id are carried
+    through for traceability only — they are NOT trustworthy foreign keys into
+    canonical_entities (that table's IDs are generated at pipeline runtime, never in
+    this shape). Every consumer must re-resolve originator_name/beneficiary_name
+    through entity consolidation, same as any other raw counterparty mention.
+    """
+
+    correspondent_txn_id: str
+    source_transaction_id: str
+    pattern_id: Optional[str] = None
+    swift_uetr: Optional[str] = None
+    originator_name: str
+    originator_account_number: Optional[str] = None
+    originator_bank_bic: Optional[str] = None
+    originator_bank_name: Optional[str] = None
+    originator_bank_country: Optional[str] = None
+    originator_canonical_entity_id: Optional[str] = None
+    beneficiary_name: str
+    beneficiary_account_number: Optional[str] = None
+    beneficiary_bank_bic: Optional[str] = None
+    beneficiary_bank_name: Optional[str] = None
+    beneficiary_bank_country: Optional[str] = None
+    beneficiary_canonical_entity_id: Optional[str] = None
+    transaction_date: date
+    transaction_amount: float
+    transaction_currency: str
+    amount_usd: float
+    swift_message_type: Optional[str] = None
+    transaction_narrative: Optional[str] = None
+    visibility_reason: Optional[str] = None
+    belongs_to_pattern: bool
+    created_at: datetime
 
 
 class Alert(BaseModel):

@@ -1,6 +1,6 @@
 """Conversational Copilot — a SEPARATE LangGraph from pipeline_graph. Invoked
 on-demand per investigator query, after the pipeline graph has already run and
-persisted its results. Reads only already-persisted MongoDB collections
+persisted its results. Reads only already-persisted collections
 (case_network_summary, ai_recommendations, network_graph_nodes/edges, patterns) and
 never re-enters pipeline_graph — answering a question must not re-run entity
 consolidation or scoring, only read what was already decided.
@@ -78,7 +78,7 @@ def _answer_via_openai(question: str, context_text: str) -> Optional[str]:
         from openai import OpenAI
         client = OpenAI(api_key=api_key)
         prompt = (
-            "You are an AML investigator's copilot. Answer the investigator's question "
+            "You are an AML investigator's AI assistant. Answer the investigator's question "
             "using ONLY the case data below — do not invent facts, and do not recompute "
             "any score or decision, just report what was already found.\n\n"
             f"Case data:\n{context_text}\n\nQuestion: {question}"

@@ -40,6 +40,10 @@ class PatternTransactionBridge(BaseModel):
     transaction_id: str
     role: str  # Initiator / Hop_1 / Continuation / Completion
     sequence_order: int
+    # TRANSACTION means transaction_id is a real transactions.transaction_id;
+    # CORRESPONDENT_LEG means it's a correspondent_transactions.correspondent_txn_id
+    # (a synthetic, HSBC-invisible leg revealed only via correspondent banking data).
+    leg_kind: str = "TRANSACTION"
 
 
 class SarFiling(BaseModel):

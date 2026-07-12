@@ -7,8 +7,9 @@ Thresholds live only in scoring_config.yaml; asserting a specific composite numb
 here would invite tuning the config to hit a number instead of trusting the formula.
 The live computed score is printed (not asserted) so it's visible while iterating.
 
-Requires a real MongoDB connection (MONGODB_URI in .env) — this is an integration
-test against the actual pipeline, not a mocked unit test.
+Runs against the local SQLite datastore (SQLITE_DB_PATH in .env, or the project-root
+default) — this is an integration test against the actual pipeline, not a mocked
+unit test.
 """
 from __future__ import annotations
 
@@ -41,7 +42,10 @@ def test_c002_lands_sar_via_corroborated_circular_flow(capsys):
     circular_flow = [p for p in patterns if p.pattern_type == "CIRCULAR_FLOW"]
     assert len(circular_flow) == 1, "expected exactly one CIRCULAR_FLOW pattern"
     assert circular_flow[0].dra_corroborated, "the circular flow must be DRA-corroborated"
-    assert len(circular_flow[0].transaction_ids) == 3, "expected a 3-leg cycle"
+    # 3-leg cycle: 2 real transactions (subject->Crestline, Bluepeak->subject) + 1
+    # correspondent leg (Crestline->Bluepeak), only visible via correspondent banking data.
+    assert len(circular_flow[0].transaction_ids) == 2, "expected 2 real transaction legs"
+    assert len(circular_flow[0].correspondent_txn_ids) == 1, "expected 1 correspondent leg closing the cycle"
 
     entities = repository.list_canonical_entities()
     crestline_entities = [

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import Optional, TypedDict
 
-from backend.models.base import Transaction
+from backend.models.base import CorrespondentTransaction, Transaction
 from backend.models.canonical_entity import CanonicalEntity
 from backend.models.enrichment import CounterpartyEnrichment
 from backend.models.graph import GraphEdge, GraphNode
@@ -21,6 +21,7 @@ class PipelineState(TypedDict):
     case_id: str
     customer_id: str
     transactions: list[Transaction]
+    correspondent_transactions: list[CorrespondentTransaction]
     canonical_entities: list[CanonicalEntity]
     enrichment: dict[str, CounterpartyEnrichment]  # keyed by canonical_entity_id
     patterns: list[PatternRecord]

@@ -4,14 +4,28 @@ the result; all decisions live in modules/*.
 """
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 
 from backend.copilot.graph import ask as copilot_ask
 from backend.datastore import repository
+from backend.datastore.client import ensure_database_ready
 from backend.pipeline_graph.graph import run_pipeline
 
-app = FastAPI(title="Counterparty Network Intelligence Engine")
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    # Self-bootstrapping local datastore: create the SQLite file + schema if it
+    # doesn't exist yet, and seed the base collections from data/*.xlsx if the
+    # file exists but is empty — so `make run` works on a clean checkout with no
+    # separate setup step.
+    ensure_database_ready()
+    yield
+
+
+app = FastAPI(title="Counterparty Network Intelligence Engine", lifespan=lifespan)
 
 
 class CopilotQuery(BaseModel):

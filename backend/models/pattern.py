@@ -24,6 +24,9 @@ class PatternRecord(BaseModel):
     participant_canonical_entity_ids: list[str]
     participant_node_ids: list[str] = []
     transaction_ids: list[str]
+    # Correspondent-leg ids corroborating this pattern (e.g. the hidden middle hop of
+    # a circular flow) — a separate ID space from transaction_ids, never conflated.
+    correspondent_txn_ids: list[str] = []
     description: str
     dra_corroborated: bool = False
     dra_alert_ids: list[str] = []

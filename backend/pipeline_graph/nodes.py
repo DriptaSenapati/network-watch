@@ -12,7 +12,11 @@ from backend.models.pipeline_state import PipelineState
 from backend.modules.ai_recommendation.recommend import build_sar_filing, make_recommendation
 from backend.modules.case_ingestion.ingest import compute_lookback_window, ingest_case
 from backend.modules.counterparty_enrichment.screen import screen_entities
-from backend.modules.entity_consolidation.consolidate import build_txn_to_entity_map, resolve_mentions
+from backend.modules.entity_consolidation.consolidate import (
+    build_correspondent_party_entity_map,
+    build_txn_to_entity_map,
+    resolve_mentions,
+)
 from backend.modules.network_construction.build import build_network
 from backend.modules.pattern_detection.detect import detect_patterns
 from backend.modules.risk_scoring.score import compute_case_score
@@ -28,13 +32,18 @@ def case_ingestion_node(state: PipelineState) -> dict:
 
     config = load_scoring_config()
     all_customer_txns = repository.list_transactions_for_customer(customer.customer_id)
-    ingested = ingest_case(case, customer, all_customer_txns, config.history_lookback_months)
+    all_correspondent_legs = repository.list_correspondent_legs_for_transactions(
+        [t.transaction_id for t in all_customer_txns]
+    )
+    ingested = ingest_case(
+        case, customer, all_customer_txns, config.history_lookback_months, all_correspondent_legs,
+    )
     return dict(ingested)
 
 
 def entity_consolidation_node(state: PipelineState) -> dict:
     existing = repository.list_canonical_entities()
-    touched, _ = resolve_mentions(state["transactions"], existing)
+    touched, _ = resolve_mentions(state["transactions"], existing, state["correspondent_transactions"])
     for entity in touched:
         repository.upsert_canonical_entity(entity)
     # Return the FULL registry relevant to this case (existing + touched), so
@@ -78,12 +87,17 @@ def pattern_detection_node(state: PipelineState) -> dict:
     customer = repository.get_customer(state["customer_id"])
     alerts = repository.list_alerts_for_case(state["case_id"])
     txn_to_entity = build_txn_to_entity_map(state["transactions"], state["canonical_entities"])
+    correspondent_party_to_entity = build_correspondent_party_entity_map(
+        state["correspondent_transactions"], state["canonical_entities"]
+    )
     window_start, _ = compute_lookback_window(case.dra_trigger_date, config.history_lookback_months)
     pattern_weights = config.structure.pattern_weights.model_dump()
 
     patterns, bridges = detect_patterns(
         state["case_id"], state["transactions"], txn_to_entity, state["canonical_entities"],
         customer.full_name, alerts, window_start, pattern_weights,
+        correspondent_legs=state["correspondent_transactions"],
+        correspondent_party_to_entity=correspondent_party_to_entity,
     )
     repository.delete_patterns_and_bridges_for_case(state["case_id"])
     for pattern in patterns:
@@ -119,6 +133,9 @@ def network_construction_node(state: PipelineState) -> dict:
                         hop2_other_customers[txn.customer_id] = other
 
     prior_case_rows = repository.list_cases_for_customer(state["customer_id"], exclude_case_id=state["case_id"])
+    correspondent_party_to_entity = build_correspondent_party_entity_map(
+        state["correspondent_transactions"], state["canonical_entities"]
+    )
 
     nodes, edges = build_network(
         case, customer, state["transactions"], state["canonical_entities"], txn_to_entity,
@@ -126,6 +143,8 @@ def network_construction_node(state: PipelineState) -> dict:
         hop2_transactions_by_entity=hop2_txns_by_entity,
         hop2_other_customers=hop2_other_customers,
         subject_prior_case_rows=prior_case_rows,
+        correspondent_legs=state["correspondent_transactions"],
+        correspondent_party_to_entity=correspondent_party_to_entity,
     )
     repository.delete_graph_nodes_for_case(state["case_id"])
     repository.delete_graph_edges_for_case(state["case_id"])

@@ -1,8 +1,10 @@
-"""Seed the 4 base MongoDB collections from data/*.xlsx.
+"""Seed the 5 base collections from data/*.xlsx into the local SQLite datastore.
 
 Run once at project setup: `python -m backend.seed` (from the project root, with
 the venv active). Idempotent — re-running upserts on primary key rather than
-blind-inserting, so it's safe to run again after fixing a data issue.
+blind-inserting, so it's safe to run again after fixing a data issue. Also invoked
+automatically by `backend.datastore.client.ensure_database_ready()` on first run
+against an empty database, so this rarely needs to be run by hand.
 
 Data hygiene (per CLAUDE.md):
   - Boolean-like values (TRUE/FALSE, Y/N, Yes/No, 1/0) are coerced to Python bool
@@ -28,7 +30,7 @@ import pandas as pd
 from pydantic import BaseModel
 
 from backend.datastore import repository
-from backend.models.base import Alert, Case, Customer, Transaction
+from backend.models.base import Alert, Case, CorrespondentTransaction, Customer, Transaction
 
 DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 
@@ -112,6 +114,15 @@ def seed_transactions() -> int:
     return count
 
 
+def seed_correspondent_transactions() -> int:
+    count = 0
+    for raw_row in _load_rows("CORRESPONDENT_TRANSACTIONS.xlsx"):
+        leg = CorrespondentTransaction(**_row_to_kwargs(CorrespondentTransaction, raw_row))
+        repository.upsert_correspondent_transaction(leg)
+        count += 1
+    return count
+
+
 def seed_cases() -> int:
     count = 0
     for raw_row in _load_rows("CASES.xlsx"):
@@ -135,9 +146,11 @@ def main() -> None:
     # at seed time (referential integrity between them is not enforced by Mongo).
     n_customers = seed_customers()
     n_transactions = seed_transactions()
+    n_correspondent_transactions = seed_correspondent_transactions()
     n_cases = seed_cases()
     n_alerts = seed_alerts()
     print(f"Seeded customers={n_customers} transactions={n_transactions} "
+          f"correspondent_transactions={n_correspondent_transactions} "
           f"cases={n_cases} alerts={n_alerts}")
 
 

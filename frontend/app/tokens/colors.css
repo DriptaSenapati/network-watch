@@ -1,0 +1,72 @@
+/* ============================================================
+   Network Watch — Color Tokens
+   Brand palette: chrome/nav/actions only.
+   Semantic risk palette: score bands, recommendation badges, flags only.
+   Never mix the two — brand red must never be read as a risk signal.
+   ============================================================ */
+
+:root {
+  /* ---- Brand (chrome, nav, primary actions, links, logo) ---- */
+  --brand-red: #DB0011;
+  --brand-red-hover: #B8000E;
+  --brand-red-active: #96000B;
+  --brand-red-tint: #FDE8EA;
+  --ink-black: #1A1A1A;
+  --white: #FFFFFF;
+
+  /* ---- Neutral greys ---- */
+  --grey-page: #F5F6F7;      /* page background */
+  --grey-border: #E8E9EB;    /* borders / dividers */
+  --grey-text-secondary: #6B6F76;
+  --grey-placeholder: #9AA0A6;
+  --grey-50: #FAFAFA;
+  --grey-100: #F5F6F7;
+  --grey-200: #E8E9EB;
+  --grey-300: #D6D8DB;
+  --grey-400: #9AA0A6;
+  --grey-500: #6B6F76;
+  --grey-600: #52565C;
+  --grey-700: #3A3D42;
+  --grey-800: #26282C;
+  --grey-900: #1A1A1A;
+
+  /* ---- Semantic risk palette (score bands / recommendations / flags) ---- */
+  --risk-sar: #B3121B;           /* SAR / Critical — filled warning-triangle */
+  --risk-sar-tint: #FBE9EA;
+  --risk-sar-border: #E7B4B8;
+
+  --risk-edd: #B8720A;           /* EDD / Elevated — filled circle */
+  --risk-edd-tint: #FBF0DF;
+  --risk-edd-border: #E9CB9A;
+
+  --risk-dismiss: #1E7B34;       /* Dismiss / Clear — filled check */
+  --risk-dismiss-tint: #E7F4EA;
+  --risk-dismiss-border: #A9D3B4;
+
+  --risk-sanctions: #6B3FA0;     /* Watchlist / sanctions hard-flag accent */
+  --risk-sanctions-tint: #F0E9F7;
+  --risk-sanctions-border: #CBB6E0;
+
+  /* ---- Semantic aliases ---- */
+  --surface-page: var(--grey-page);
+  --surface-card: var(--white);
+  --surface-sunken: #EFF0F2;
+  --surface-overlay: rgba(26, 26, 26, 0.5);
+  --surface-header: var(--white);
+
+  --border-default: var(--grey-border);
+  --border-strong: var(--grey-300);
+  --border-focus: var(--brand-red);
+
+  --text-primary: var(--ink-black);
+  --text-secondary: var(--grey-text-secondary);
+  --text-placeholder: var(--grey-placeholder);
+  --text-inverse: var(--white);
+  --text-link: var(--brand-red);
+  --text-link-hover: var(--brand-red-hover);
+
+  --action-primary: var(--brand-red);
+  --action-primary-hover: var(--brand-red-hover);
+  --action-primary-active: var(--brand-red-active);
+  --action-primary-text: var(--white);
+}

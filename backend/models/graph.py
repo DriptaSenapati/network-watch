@@ -36,8 +36,12 @@ class GraphEdge(BaseModel):
     case_id: str
     source_node_id: str
     target_node_id: str
-    edge_kind: str  # TRANSACTION / KYC_LINK / WATCHLIST_LINK / PRIOR_CASE_LINK
+    edge_kind: str  # TRANSACTION / KYC_LINK / WATCHLIST_LINK / PRIOR_CASE_LINK / CORRESPONDENT_LEG
     txn_count: int = 0
     total_amount_usd: float = 0.0
     transaction_ids: list[str] = []
+    # Populated instead of transaction_ids for CORRESPONDENT_LEG edges — a
+    # correspondent_txn_id is not a transaction_id and must never be conflated with
+    # one (downstream code treats transaction_ids as a literal FK into `transactions`).
+    correspondent_txn_ids: list[str] = []
     created_at: datetime

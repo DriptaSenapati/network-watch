@@ -26,7 +26,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Optional
 
-from backend.models.base import Transaction
+from backend.models.base import CorrespondentTransaction, Transaction
 from backend.models.canonical_entity import CanonicalEntity
 
 _LEGAL_SUFFIXES = {
@@ -88,12 +88,29 @@ def _weight_to_probability(weight: float) -> float:
 class _Mention:
     __slots__ = ("name", "bank_bic", "account_country", "account_number_last4", "txn_date")
 
-    def __init__(self, txn: Transaction) -> None:
-        self.name = txn.cpy_name
-        self.bank_bic = txn.cpy_bank_bic
-        self.account_country = txn.cpy_account_country
-        self.account_number_last4 = txn.cpy_account_number
-        self.txn_date = txn.transaction_date
+    def __init__(self, name: str, bank_bic: Optional[str], account_country: Optional[str],
+                 account_number_last4: Optional[str], txn_date) -> None:
+        self.name = name
+        self.bank_bic = bank_bic
+        self.account_country = account_country
+        self.account_number_last4 = account_number_last4
+        self.txn_date = txn_date
+
+    @classmethod
+    def from_transaction(cls, txn: Transaction) -> "_Mention":
+        return cls(txn.cpy_name, txn.cpy_bank_bic, txn.cpy_account_country, txn.cpy_account_number, txn.transaction_date)
+
+    @classmethod
+    def from_correspondent_party(cls, leg: CorrespondentTransaction, side: str) -> "_Mention":
+        """side is 'ORIGINATOR' or 'BENEFICIARY'. The correspondent table has no
+        separate account-country field distinct from the bank's own country — the
+        bank country is used as a weak corroborating proxy, same role account_country
+        plays for an ordinary transaction mention."""
+        if side == "ORIGINATOR":
+            return cls(leg.originator_name, leg.originator_bank_bic, leg.originator_bank_country,
+                       leg.originator_account_number, leg.transaction_date)
+        return cls(leg.beneficiary_name, leg.beneficiary_bank_bic, leg.beneficiary_bank_country,
+                   leg.beneficiary_account_number, leg.transaction_date)
 
 
 def fellegi_sunter_score(mention: _Mention, entity: CanonicalEntity) -> float:
@@ -188,18 +205,52 @@ def _resolve_internal(txn: Transaction, existing_by_id: dict[str, CanonicalEntit
     )
 
 
+def _resolve_external_mention(
+    mention: _Mention,
+    by_id: dict[str, CanonicalEntity],
+    external_candidates: list[CanonicalEntity],
+    touched: dict[str, CanonicalEntity],
+    now: datetime,
+) -> CanonicalEntity:
+    match = _best_match(mention, external_candidates)
+    if match is not None:
+        entity, weight = match
+        entity = _merge_mention_into_entity(entity, mention, weight, now)
+    else:
+        entity = _new_external_entity(mention, now)
+        external_candidates.append(entity)
+    by_id[entity.canonical_entity_id] = entity
+    touched[entity.canonical_entity_id] = entity
+    return entity
+
+
 def resolve_mentions(
     transactions: list[Transaction],
     existing_entities: list[CanonicalEntity],
+    correspondent_legs: Optional[list[CorrespondentTransaction]] = None,
     now: Optional[datetime] = None,
 ) -> tuple[list[CanonicalEntity], dict[str, str]]:
-    """Resolve every transaction's counterparty mention to a canonical entity.
+    """Resolve every transaction's counterparty mention, plus every correspondent
+    leg's originator/beneficiary mention, to a canonical entity.
+
+    `correspondent_legs` rows reveal parties HSBC never sees as an ordinary
+    transaction counterparty (e.g. a correspondent-forwarded intermediate hop) — their
+    originator_name/beneficiary_name are fed through the exact same Fellegi-Sunter
+    matching path as any other external mention, never trusting the correspondent
+    file's own (untrustworthy, non-runtime-shaped) canonical_entity_id columns. This
+    is what collapses a name variant that only ever appears in a correspondent leg
+    (e.g. "CRESTLINE GLBL FZE LLC") onto the same entity as its transaction-side
+    spelling ("Crestline Global FZE").
 
     Returns (touched_entities, transaction_id -> canonical_entity_id). `touched_entities`
     contains every entity that was matched or newly created during this call — callers
     upsert all of them (upsert is idempotent, so re-touching an unchanged entity is safe).
+    Correspondent-party resolution can be reconstructed afterwards from the returned
+    entities via `build_correspondent_party_entity_map`, mirroring how
+    `build_txn_to_entity_map` reconstructs transaction resolution.
     """
     now = now or datetime.now(timezone.utc)
+    correspondent_legs = correspondent_legs or []
     by_id: dict[str, CanonicalEntity] = {e.canonical_entity_id: e for e in existing_entities}
     external_candidates: list[CanonicalEntity] = [
         e for e in existing_entities if not e.is_hsbc_customer
@@ -216,18 +267,14 @@ def resolve_mentions(
             txn_to_entity[txn.transaction_id] = entity.canonical_entity_id
             continue
 
-        mention = _Mention(txn)
-        match = _best_match(mention, external_candidates)
-        if match is not None:
-            entity, weight = match
-            entity = _merge_mention_into_entity(entity, mention, weight, now)
-        else:
-            entity = _new_external_entity(mention, now)
-            external_candidates.append(entity)
-
-        by_id[entity.canonical_entity_id] = entity
-        touched[entity.canonical_entity_id] = entity
+        mention = _Mention.from_transaction(txn)
+        entity = _resolve_external_mention(mention, by_id, external_candidates, touched, now)
         txn_to_entity[txn.transaction_id] = entity.canonical_entity_id
+
+    for leg in correspondent_legs:
+        for side in ("ORIGINATOR", "BENEFICIARY"):
+            mention = _Mention.from_correspondent_party(leg, side)
+            _resolve_external_mention(mention, by_id, external_candidates, touched, now)
 
     return list(touched.values()), txn_to_entity
 
@@ -246,4 +293,23 @@ def build_txn_to_entity_map(transactions: list[Transaction], entities: list[Cano
             mapping[txn.transaction_id] = _internal_entity_id(txn.cpy_hsbc_customer_id)
         elif txn.cpy_name in variant_to_id:
             mapping[txn.transaction_id] = variant_to_id[txn.cpy_name]
+    return mapping
+
+
+def build_correspondent_party_entity_map(
+    correspondent_legs: list[CorrespondentTransaction], entities: list[CanonicalEntity]
+) -> dict[str, str]:
+    """Reconstructs (correspondent_txn_id, "ORIGINATOR"|"BENEFICIARY") -> canonical_entity_id
+    from a final entities list alone, exactly mirroring build_txn_to_entity_map's
+    variant-membership reconstruction — used by pipeline nodes that run after entity
+    consolidation. Keyed by "{correspondent_txn_id}:{side}" so both sides of the same
+    leg can resolve to different entities.
+    """
+    variant_to_id = {variant: e.canonical_entity_id for e in entities for variant in e.raw_name_variants}
+    mapping: dict[str, str] = {}
+    for leg in correspondent_legs:
+        if leg.originator_name in variant_to_id:
+            mapping[f"{leg.correspondent_txn_id}:ORIGINATOR"] = variant_to_id[leg.originator_name]
+        if leg.beneficiary_name in variant_to_id:
+            mapping[f"{leg.correspondent_txn_id}:BENEFICIARY"] = variant_to_id[leg.beneficiary_name]
     return mapping
