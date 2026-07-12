@@ -86,8 +86,19 @@ def pattern_detection_node(state: PipelineState) -> dict:
     window_start, _ = compute_lookback_window(case.dra_trigger_date, config.history_lookback_months)
     pattern_weights = config.structure.pattern_weights.model_dump()
 
+    # state["canonical_entities"] is the FULL persistent registry (every entity
+    # from every case ever processed — entity_consolidation_node needs the whole
+    # thing to match new mentions against). detect_cross_case must only ever see
+    # entities that are actually this case's own counterparties (its own
+    # transactions + revealed correspondent-leg parties) — otherwise it flags an
+    # entity that belongs to a completely unrelated case's network purely
+    # because it happens to sit in the same global registry with an early
+    # first_seen_date.
+    case_entity_ids = set(txn_to_entity.values()) | set(correspondent_party_to_entity.values())
+    case_entities = [e for e in state["canonical_entities"] if e.canonical_entity_id in case_entity_ids]
+
     patterns, bridges = detect_patterns(
-        state["case_id"], state["transactions"], txn_to_entity, state["canonical_entities"],
+        state["case_id"], state["transactions"], txn_to_entity, case_entities,
         customer.full_name, alerts, window_start, pattern_weights,
         correspondent_legs=state["correspondent_transactions"],
         correspondent_party_to_entity=correspondent_party_to_entity,
