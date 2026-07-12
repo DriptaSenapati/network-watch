@@ -86,31 +86,45 @@ def _weight_to_probability(weight: float) -> float:
 
 
 class _Mention:
-    __slots__ = ("name", "bank_bic", "account_country", "account_number_last4", "txn_date")
+    __slots__ = ("name", "bank_bic", "account_country", "account_number_last4", "seen_date")
 
     def __init__(self, name: str, bank_bic: Optional[str], account_country: Optional[str],
-                 account_number_last4: Optional[str], txn_date) -> None:
+                 account_number_last4: Optional[str], seen_date) -> None:
         self.name = name
         self.bank_bic = bank_bic
         self.account_country = account_country
         self.account_number_last4 = account_number_last4
-        self.txn_date = txn_date
+        # When this mention actually landed in HSBC's own systems — NOT the nominal
+        # transaction_date. A pipeline is triggered by ingestion in real deployment
+        # (per CLAUDE.md, cases/alerts fire automatically as data arrives), so
+        # "when did we first know about this counterparty" is an ingestion-time
+        # question. Using transaction_date instead would let a backdated or
+        # late-arriving transaction (e.g. a correspondent-leg cover payment only
+        # revealed weeks later via SWIFT gpi tracking) claim an entity was "first
+        # seen" earlier than HSBC's own systems actually knew about it.
+        self.seen_date = seen_date
 
     @classmethod
     def from_transaction(cls, txn: Transaction) -> "_Mention":
-        return cls(txn.cpy_name, txn.cpy_bank_bic, txn.cpy_account_country, txn.cpy_account_number, txn.transaction_date)
+        return cls(
+            txn.cpy_name, txn.cpy_bank_bic, txn.cpy_account_country, txn.cpy_account_number,
+            txn.ingestion_timestamp.date(),
+        )
 
     @classmethod
     def from_correspondent_party(cls, leg: CorrespondentTransaction, side: str) -> "_Mention":
         """side is 'ORIGINATOR' or 'BENEFICIARY'. The correspondent table has no
         separate account-country field distinct from the bank's own country — the
         bank country is used as a weak corroborating proxy, same role account_country
-        plays for an ordinary transaction mention."""
+        plays for an ordinary transaction mention. No ingestion_timestamp field exists
+        on this table (unlike Transaction) — created_at (when this correspondent-leg
+        record was itself written to the datastore, i.e. when the cover-payment
+        tracking revealed it) is the closest equivalent "landed in the system" date."""
         if side == "ORIGINATOR":
             return cls(leg.originator_name, leg.originator_bank_bic, leg.originator_bank_country,
-                       leg.originator_account_number, leg.transaction_date)
+                       leg.originator_account_number, leg.created_at.date())
         return cls(leg.beneficiary_name, leg.beneficiary_bank_bic, leg.beneficiary_bank_country,
-                   leg.beneficiary_account_number, leg.transaction_date)
+                   leg.beneficiary_account_number, leg.created_at.date())
 
 
 def fellegi_sunter_score(mention: _Mention, entity: CanonicalEntity) -> float:
@@ -154,8 +168,8 @@ def _merge_mention_into_entity(entity: CanonicalEntity, mention: _Mention, weigh
     if mention.account_number_last4 and mention.account_number_last4 not in entity.known_account_number_last4s:
         entity.known_account_number_last4s.append(mention.account_number_last4)
     entity.match_confidence = max(entity.match_confidence, _weight_to_probability(weight))
-    entity.first_seen_date = min(d for d in (entity.first_seen_date, mention.txn_date) if d is not None)
-    entity.last_seen_date = max(d for d in (entity.last_seen_date, mention.txn_date) if d is not None)
+    entity.first_seen_date = min(d for d in (entity.first_seen_date, mention.seen_date) if d is not None)
+    entity.last_seen_date = max(d for d in (entity.last_seen_date, mention.seen_date) if d is not None)
     entity.last_updated_at = now
     return entity
 
@@ -172,8 +186,8 @@ def _new_external_entity(mention: _Mention, now: datetime) -> CanonicalEntity:
         known_account_countries=[mention.account_country] if mention.account_country else [],
         known_account_number_last4s=[mention.account_number_last4] if mention.account_number_last4 else [],
         match_confidence=1.0,  # first-seen mention defines the entity
-        first_seen_date=mention.txn_date,
-        last_seen_date=mention.txn_date,
+        first_seen_date=mention.seen_date,
+        last_seen_date=mention.seen_date,
         created_at=now,
         last_updated_at=now,
     )
@@ -184,10 +198,15 @@ def _internal_entity_id(hsbc_customer_id: str) -> str:
 
 
 def _resolve_internal(txn: Transaction, existing_by_id: dict[str, CanonicalEntity], now: datetime) -> CanonicalEntity:
+    # See _Mention.seen_date's comment: ingestion_timestamp, not transaction_date —
+    # "first seen" means "first known to HSBC's own systems", not the nominal date
+    # printed on the payment message.
+    seen_date = txn.ingestion_timestamp.date()
     entity_id = _internal_entity_id(txn.cpy_hsbc_customer_id)  # type: ignore[arg-type]
     existing = existing_by_id.get(entity_id)
     if existing is not None:
-        existing.last_seen_date = max(existing.last_seen_date or txn.transaction_date, txn.transaction_date)
+        existing.first_seen_date = min(d for d in (existing.first_seen_date, seen_date) if d is not None)
+        existing.last_seen_date = max(d for d in (existing.last_seen_date, seen_date) if d is not None)
         existing.last_updated_at = now
         return existing
     return CanonicalEntity(
@@ -198,8 +217,8 @@ def _resolve_internal(txn: Transaction, existing_by_id: dict[str, CanonicalEntit
         hsbc_customer_id=txn.cpy_hsbc_customer_id,
         raw_name_variants=[txn.cpy_name],
         match_confidence=1.0,
-        first_seen_date=txn.transaction_date,
-        last_seen_date=txn.transaction_date,
+        first_seen_date=seen_date,
+        last_seen_date=seen_date,
         created_at=now,
         last_updated_at=now,
     )
