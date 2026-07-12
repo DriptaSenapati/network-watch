@@ -16,10 +16,26 @@ const NODE_META: Record<string, { label: string; icon: IconName }> = {
   counterparty_enrichment: { label: "Counterparty Enrichment", icon: "shield-alert" },
   pattern_detection: { label: "Pattern Detection", icon: "git-branch" },
   network_construction: { label: "Network Construction", icon: "share-2" },
-  risk_scoring: { label: "Risk Scoring", icon: "bar-chart-2" },
-  ai_recommendation: { label: "AI Insights", icon: "sparkles" },
+  network_intelligence_assembly: { label: "Network Intelligence Assembly", icon: "bar-chart-2" },
+  ai_risk_assessment: { label: "AI Risk Assessment", icon: "sparkles" },
+  network_annotation: { label: "Network Annotation", icon: "share-2" },
   sar_filing: { label: "SAR Filing", icon: "file-text" },
 };
+
+// These fields carry large nested objects (the full case dossier / full risky-
+// entity/edge arrays the decision engine produced) — deliberately logged in full
+// for compliance auditability, but rendered as a collapsible JSON block rather
+// than crammed into the flat scalar-value grid below.
+const EXPANDABLE_DETAIL_FIELDS = new Set([
+  "dossier",
+  "risky_entities",
+  "risky_edges",
+  "key_evidence",
+  "entities",
+  "variant_matches",
+  "field_reference",
+  "suggested_patterns",
+]);
 
 interface Run {
   runId: string;
@@ -44,15 +60,25 @@ function groupIntoRuns(entries: AuditTrailEntryRecord[]): Run[] {
 
 function formatDetailValue(value: unknown): string {
   if (value === null || value === undefined) return "—";
-  if (Array.isArray(value)) return value.length ? value.map((v) => humanize(String(v))).join(", ") : "none";
+  if (Array.isArray(value)) {
+    if (value.length === 0) return "none";
+    // Any array item that's itself an object/array has no meaningful scalar
+    // string form (String(obj) is always the useless "[object Object]") — a
+    // field like this belongs in EXPANDABLE_DETAIL_FIELDS instead, but fall
+    // back to real JSON rather than a broken placeholder if one slips through.
+    return value.map((v) => (v !== null && typeof v === "object" ? JSON.stringify(v) : humanize(String(v)))).join(", ");
+  }
   if (typeof value === "boolean") return value ? "Yes" : "No";
   if (typeof value === "number") return Number.isInteger(value) ? String(value) : value.toFixed(2);
+  if (typeof value === "object") return JSON.stringify(value);
   return String(value);
 }
 
 function NodeStep({ entry, isLast }: { entry: AuditTrailEntryRecord; isLast: boolean }) {
   const meta = NODE_META[entry.node_name] ?? { label: humanize(entry.node_name), icon: "info" as IconName };
-  const detailEntries = Object.entries(entry.details ?? {});
+  const allDetailEntries = Object.entries(entry.details ?? {});
+  const detailEntries = allDetailEntries.filter(([k]) => !EXPANDABLE_DETAIL_FIELDS.has(k));
+  const expandableEntries = allDetailEntries.filter(([k]) => EXPANDABLE_DETAIL_FIELDS.has(k));
 
   return (
     <div style={{ display: "flex", gap: 14 }}>
@@ -95,6 +121,9 @@ function NodeStep({ entry, isLast }: { entry: AuditTrailEntryRecord; isLast: boo
             ))}
           </div>
         )}
+        {expandableEntries.map(([k, v]) => (
+          <RawJsonDetail key={k} label={humanize(k)} value={v} />
+        ))}
         <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
           {entry.output_state_keys.map((k) => (
             <Tag key={k}>{k}</Tag>
@@ -105,11 +134,44 @@ function NodeStep({ entry, isLast }: { entry: AuditTrailEntryRecord; isLast: boo
   );
 }
 
+function RawJsonDetail({ label, value }: { label: string; value: unknown }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <div style={{ marginBottom: 8 }}>
+      <div
+        onClick={() => setOpen((v) => !v)}
+        style={{ display: "flex", alignItems: "center", gap: 6, cursor: "pointer", fontSize: "var(--text-xs)", fontWeight: 700, color: "var(--text-secondary)" }}
+      >
+        <Icon name={open ? "chevron-down" : "chevron-right"} size={12} />
+        {label}
+      </div>
+      {open && (
+        <pre
+          style={{
+            fontSize: "var(--text-2xs)",
+            background: "var(--grey-50)",
+            border: "1px solid var(--border-default)",
+            borderRadius: "var(--radius-sm)",
+            padding: 10,
+            marginTop: 6,
+            maxHeight: 320,
+            overflow: "auto",
+            whiteSpace: "pre-wrap",
+            wordBreak: "break-word",
+          }}
+        >
+          {JSON.stringify(value, null, 2)}
+        </pre>
+      )}
+    </div>
+  );
+}
+
 function RunAccordion({ run, defaultOpen }: { run: Run; defaultOpen: boolean }) {
   const [open, setOpen] = useState(defaultOpen);
   const lastNode = run.entries[run.entries.length - 1];
-  const scoringEntry = run.entries.find((e) => e.node_name === "risk_scoring");
-  const band = scoringEntry?.details?.band as string | undefined;
+  const scoringEntry = run.entries.find((e) => e.node_name === "ai_risk_assessment");
+  const band = scoringEntry?.details?.decision as string | undefined;
 
   return (
     <Card>

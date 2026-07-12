@@ -10,6 +10,7 @@ export function CaseTabsNav({ caseId, patternCount }: { caseId: string; patternC
 
   const items: TabItem[] = [
     { label: "Overview", value: "overview" },
+    { label: "Entity Consolidation", value: "consolidation" },
     { label: "Network", value: "network" },
     { label: "Patterns", value: "patterns", badge: patternCount || undefined },
     { label: "Score Breakdown", value: "score" },

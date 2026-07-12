@@ -22,7 +22,25 @@ async def lifespan(_app: FastAPI):
     # file exists but is empty — so `make run` works on a clean checkout with no
     # separate setup step.
     ensure_database_ready()
+    _run_pipeline_for_closed_cases()
     yield
+
+
+def _run_pipeline_for_closed_cases() -> None:
+    # Closed cases never get run from the UI (the "Run"/"Re-run" action there is
+    # gated to open cases only — see CaseQueueView.tsx), so their canonical
+    # entities / network graph would otherwise never exist on disk. Pre-computing
+    # them at startup matters beyond just having something to show: cross-case
+    # linkage (network_level_links) can only discover a shared canonical entity in
+    # a prior case's *already-persisted* network, so a closed case's pipeline must
+    # have run at least once before any later case can find it. Sorted by
+    # case_open_date (list_cases' ordering) so older closed cases seed the
+    # registry before newer ones might depend on them.
+    for case in repository.list_cases(status="Closed"):
+        try:
+            run_pipeline(case.case_id)
+        except Exception as exc:  # noqa: BLE001 — one bad case must not block server startup
+            print(f"Startup pipeline run failed for closed case {case.case_id}: {exc}")
 
 
 app = FastAPI(title="Counterparty Network Intelligence Engine", lifespan=lifespan)
@@ -37,11 +55,12 @@ def run_case(case_id: str):
     if repository.get_case(case_id) is None:
         raise HTTPException(status_code=404, detail=f"Case not found: {case_id}")
     result = run_pipeline(case_id)
+    recommendation = result["recommendation"]
     return {
         "case_id": case_id,
-        "band": result["network_summary"].band if result["network_summary"] else None,
-        "composite_score": result["network_summary"].composite_score if result["network_summary"] else None,
-        "decision": result["recommendation"].decision if result["recommendation"] else None,
+        "decision": recommendation.decision if recommendation else None,
+        "confidence": recommendation.confidence if recommendation else None,
+        "ai_risk_score": recommendation.ai_risk_score if recommendation else None,
     }
 
 

@@ -190,6 +190,12 @@ def list_cases_for_customer(customer_id: str, exclude_case_id: Optional[str] = N
     return _find_many("cases", filter_, Case)
 
 
+def list_cases(status: Optional[str] = None) -> list[Case]:
+    filter_: dict = {"case_status": status} if status else {}
+    cases = _find_many("cases", filter_, Case)
+    return sorted(cases, key=lambda c: c.case_open_date)
+
+
 def upsert_alert(alert: Alert) -> None:
     _upsert("alerts", "alert_id", alert)
 
@@ -251,6 +257,36 @@ def upsert_pattern_transaction_bridge(bridge: PatternTransactionBridge) -> None:
 
 def list_bridges_for_pattern(pattern_id: str) -> list[PatternTransactionBridge]:
     return _find_many("pattern_transaction_bridge", {"pattern_id": pattern_id}, PatternTransactionBridge)
+
+
+def list_prior_network_links(canonical_entity_ids: list[str], exclude_case_id: str) -> list[tuple[Case, str]]:
+    """Network-level (cross-case) prior-case linkage: finds other cases whose
+    already-persisted network contains a node for any of the given canonical entity
+    IDs — the entity registry persisting across cases (per CLAUDE.md) is the join
+    key. Returns (prior_case, canonical_entity_id) pairs, one per distinct
+    (case, entity) match, for network_construction to attribute onto the right node
+    in *this* case's own graph."""
+    if not canonical_entity_ids:
+        return []
+    matches = _find_many(
+        "network_graph_nodes",
+        {"canonical_entity_id": {"$in": canonical_entity_ids}, "case_id": {"$ne": exclude_case_id}},
+        GraphNode,
+    )
+    seen: set[tuple[str, str]] = set()
+    links: list[tuple[Case, str]] = []
+    cases_by_id: dict[str, Optional[Case]] = {}
+    for node in matches:
+        key = (node.case_id, node.canonical_entity_id or "")
+        if key in seen or not node.canonical_entity_id:
+            continue
+        seen.add(key)
+        if node.case_id not in cases_by_id:
+            cases_by_id[node.case_id] = get_case(node.case_id)
+        prior_case = cases_by_id[node.case_id]
+        if prior_case is not None:
+            links.append((prior_case, node.canonical_entity_id))
+    return links
 
 
 def upsert_graph_node(node: GraphNode) -> None:
@@ -321,3 +357,23 @@ def insert_audit_entry(entry: AuditTrailEntry) -> None:
 
 def list_audit_trail_for_case(case_id: str) -> list[AuditTrailEntry]:
     return _find_many("audit_trail", {"case_id": case_id}, AuditTrailEntry)
+
+
+_RUNTIME_COLLECTIONS = (
+    "canonical_entities", "counterparty_enrichment", "patterns", "pattern_transaction_bridge",
+    "network_graph_nodes", "network_graph_edges", "case_network_summary", "ai_recommendations",
+    "sar_filings", "audit_trail",
+)
+
+
+def clear_runtime_collections() -> None:
+    """Wipes every runtime (non-seeded) collection — never the 5 base collections.
+    For test isolation only: `canonical_entities` persisting across cases is a
+    deliberate production feature (it's what makes cross-case linkage possible),
+    but it means calibration tests must start from a known-empty runtime state or
+    a stray entity from an unrelated manual run can pollute an assertion (e.g. the
+    CROSS_CASE pattern proxy firing on leftover registry entries)."""
+    conn = get_connection()
+    for table in _RUNTIME_COLLECTIONS:
+        conn.execute(f"DELETE FROM {table}")
+    conn.commit()

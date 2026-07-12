@@ -2,10 +2,14 @@ import Link from "next/link";
 import { ScoreGauge } from "@/components/domain-scoring/ScoreGauge";
 import { RiskBadge } from "@/components/domain-scoring/RiskBadge";
 import { SLAPill } from "@/components/domain-scoring/SLAPill";
+import { Badge } from "@/components/data-display/Badge";
 import { Icon } from "@/components/core/Icon";
 import { CaseTabsNav } from "@/components/layout/CaseTabsNav";
-import { daysUntil } from "@/lib/date";
+import { daysUntil, formatDate } from "@/lib/date";
 import type { CaseRecord, CustomerRecord, CaseNetworkSummaryRecord, AIRecommendationRecord } from "@/lib/db/types";
+
+const DECISION_TONE = { SAR: "sar", EDD: "edd", Dismiss: "dismiss" } as const;
+const DECISION_ICON = { SAR: "▲", EDD: "●", Dismiss: "✓" } as const;
 
 /**
  * Sticky case-detail header — persistent across every case sub-tab. Score gauge +
@@ -25,7 +29,20 @@ export function CaseHeader({
   recommendation: AIRecommendationRecord | null;
   patternCount: number;
 }) {
-  const rationale = recommendation?.narrative.split(/(?<=[.!?])\s/)[0] ?? "Analysis in progress.";
+  // Closed cases never get a fresh AI recommendation (the pipeline intentionally
+  // skips AI assessment for them) — fall back to the real, final decision already
+  // on file rather than showing a stale/absent AI badge.
+  const isOpen = caseRecord.case_status === "Open";
+  const filedDecision = !isOpen ? (caseRecord.investigator_decision as keyof typeof DECISION_TONE | null) : null;
+  const closedDateLabel = caseRecord.case_close_date ? formatDate(caseRecord.case_close_date) : null;
+  const rationale =
+    recommendation?.executive_summary ??
+    (filedDecision
+      ? caseRecord.case_disposition ??
+        `Case closed${closedDateLabel ? ` ${closedDateLabel}` : ""} — filed as ${filedDecision}.`
+      : !isOpen
+      ? `Case closed${closedDateLabel ? ` ${closedDateLabel}` : ""} — no decision on file.`
+      : "Analysis in progress.");
 
   return (
     <div style={{ background: "var(--white)", borderBottom: "1px solid var(--border-default)", flexShrink: 0 }}>
@@ -88,17 +105,45 @@ export function CaseHeader({
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: 24 }}>
           <div style={{ textAlign: "right" }}>
-            <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)", fontWeight: 600, marginBottom: 4 }}>Due Date</div>
-            <SLAPill daysLeft={daysUntil(caseRecord.case_due_date)} />
+            <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)", fontWeight: 600, marginBottom: 4 }}>
+              {isOpen ? "Due Date" : "Closed"}
+            </div>
+            {isOpen ? (
+              <SLAPill daysLeft={daysUntil(caseRecord.case_due_date)} />
+            ) : (
+              <span style={{ fontSize: "var(--text-sm)", fontWeight: 700, color: "var(--ink-black)", fontVariantNumeric: "tabular-nums" }}>
+                {closedDateLabel ?? "—"}
+              </span>
+            )}
           </div>
-          {summary && <ScoreGauge score={summary.composite_score} band={summary.band} size={92} label="" />}
-          {recommendation && <RiskBadge decision={recommendation.decision} confidence={recommendation.confidence} size="lg" />}
+          {recommendation ? (
+            <>
+              <ScoreGauge score={recommendation.ai_risk_score} band={recommendation.decision} size={92} label="" />
+              <RiskBadge decision={recommendation.decision} confidence={recommendation.confidence} size="lg" />
+            </>
+          ) : (
+            filedDecision && (
+              <div style={{ textAlign: "right" }}>
+                <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)", fontWeight: 600, marginBottom: 4 }}>Filed Decision</div>
+                <Badge tone={DECISION_TONE[filedDecision]} icon={DECISION_ICON[filedDecision]}>
+                  {filedDecision}
+                </Badge>
+              </div>
+            )
+          )}
         </div>
       </div>
-      {recommendation && (
+      {(recommendation || !isOpen) && (
         <div style={{ padding: "0 28px 14px", display: "flex", alignItems: "center", gap: 8 }}>
           <Icon name="info" size={14} color="var(--text-secondary)" />
           <span style={{ fontSize: "var(--text-base)", color: "var(--grey-700)" }}>{rationale}</span>
+          {summary && (summary.watchlist_hit_count > 0 || summary.cross_case_link_count > 0) && (
+            <span style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
+              ({summary.watchlist_hit_count > 0 && `${summary.watchlist_hit_count} watchlist hit${summary.watchlist_hit_count === 1 ? "" : "s"}`}
+              {summary.watchlist_hit_count > 0 && summary.cross_case_link_count > 0 && ", "}
+              {summary.cross_case_link_count > 0 && `${summary.cross_case_link_count} cross-case link${summary.cross_case_link_count === 1 ? "" : "s"}`})
+            </span>
+          )}
         </div>
       )}
       <div style={{ padding: "0 28px" }}>

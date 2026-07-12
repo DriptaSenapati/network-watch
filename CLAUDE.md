@@ -14,11 +14,19 @@ history by hand. This is slow and inconsistent.
 
 **What the platform does:** At case generation, it automatically:
 1. Consolidates every raw counterparty mention into canonical entities (probabilistic
-   record linkage — Fellegi-Sunter)
-2. Builds a scored counterparty network graph (1st/2nd hop, 6-month transaction lookback)
+   record linkage — Fellegi-Sunter), including linkage across cases (persistent
+   entity registry) and prior/cross-case history
+2. Builds a counterparty network graph (1st/2nd hop, 6-month transaction lookback,
+   subject- and network-level prior-case linkage)
 3. Detects multi-transaction patterns (structuring, circular flow, pass-through layering)
-4. Produces an explainable entity → network → composite risk score
-5. Generates an AI recommendation (SAR / EDD / Dismiss) with full score decomposition
+4. Assembles a structured case dossier — the full network topology, hop distance,
+   transfer windows, KYC/PEP/sanctions/watchlist hits, prior/cross-case links, and
+   detected patterns, with no scoring or opinion applied
+5. An LLM (temperature 0) — or a deterministic fallback engine when no LLM is
+   available — reasons over that dossier to decide SAR / EDD / Dismiss, identifies
+   which specific entities/connections are risky and why, and emits a numeric
+   confidence; the decision then loops back to flag those entities/connections on
+   the persisted graph, additive to the pattern highlighting already there
 6. Exposes a conversational copilot (LangGraph) for investigators to query the network
    in natural language
 
@@ -36,12 +44,12 @@ history by hand. This is slow and inconsistent.
   outputs — live in this one file. Each logical "collection" named throughout this
   document is implemented as one SQLite table storing a JSON document per row (a
   `data` column) plus a handful of indexed lookup columns for that collection's own
-  query patterns (see `backend/datastore/client.py`'s `COLLECTIONS` map) — this keeps
+  query patterns (see `backend/datastore/client.py`'s `COLLECTION_MODELS` map) — this keeps
   every schema below accurate as a *document* shape, just persisted on SQLite instead
   of Mongo.
 - **Self-bootstrapping is a hard requirement, not a nice-to-have.** There is no
   separate infra setup step to hand-wave: on first run, if the `.db` file doesn't
-  exist, the code creates it and the full schema, then seeds the four base collections
+  exist, the code creates it and the full schema, then seeds the five base collections
   from `data/*.xlsx`. If the file already exists but is empty (e.g. a fresh clone with
   an empty file, or someone wiped the base tables), the code detects that and seeds it
   too. This runs automatically both from the FastAPI startup hook (`make run` / API
@@ -54,13 +62,15 @@ history by hand. This is slow and inconsistent.
 - **`data/` folder** in the project root holds the source Excel files:
   - `data/CUSTOMERS.xlsx`
   - `data/TRANSACTIONS.xlsx`
+  - `data/CORRESPONDENT_TRANSACTIONS.xlsx`
   - `data/CASES.xlsx`
   - `data/ALERTS.xlsx`
 - A seeding script (`backend/seed.py`) reads each Excel file with `pandas`/`openpyxl`
   and inserts one document (row) per matching collection/table (lower-cased table
-  name: `customers`, `transactions`, `cases`, `alerts`). Idempotent — upsert on
-  primary key, not blind insert — so it's safe to run again after fixing a data issue,
-  and safe to be invoked automatically by `ensure_database_ready()`.
+  name: `customers`, `transactions`, `correspondent_transactions`, `cases`, `alerts`).
+  Idempotent — upsert on primary key, not blind insert — so it's safe to run again
+  after fixing a data issue, and safe to be invoked automatically by
+  `ensure_database_ready()`.
 - **Data hygiene on load:**
   - Coerce boolean-like Excel values (`TRUE`/`FALSE`, `Y`/`N`, `Yes`/`No`, `1`/`0`) to
     Python `bool` explicitly — raise on unrecognized values rather than defaulting silently.
@@ -75,7 +85,7 @@ history by hand. This is slow and inconsistent.
 
 ## Backend Modules
 
-Modules 1-6 below (Case Ingestion through AI Recommendation Engine) are not called as a
+Modules 1-8 below (Case Ingestion through Network Annotation) are not called as a
 plain sequential Python function chain — they execute as **nodes in a single LangGraph
 `StateGraph`** that IS the pipeline. See "Pipeline Orchestration (LangGraph)" below for
 how that's structured; the list here is the logical module boundaries, not the calling
@@ -91,15 +101,23 @@ mechanism.
    pass-through layering).
 4. **Network Construction** — builds the graph (nodes + edges), 1st/2nd hop
    traversal, 6-month transaction lookback, visibility tiers with collapsed
-   supernodes for low-materiality counterparties.
-5. **Risk Scoring** — three-level scoring: entity → network → composite case score,
-   fully explainable via a `ScoreBreakdown` object.
-6. **AI Recommendation Engine** — synthesizes all signals into SAR / EDD / Dismiss
-   with a plain-language, auditable rationale.
-7. **LangGraph Conversational Copilot** — a **separate** graph from the pipeline above.
+   supernodes for low-materiality counterparties, and subject-/network-level
+   prior-case linkage (including cross-case links via shared canonical entities).
+5. **Network Intelligence Assembly** — deterministic, no LLM, no scoring: bundles the
+   graph topology, enrichment, patterns, and prior/cross-case links into one
+   structured `CaseDossier` — everything the AI Risk Decision Engine needs, in one
+   auditable place.
+6. **AI Risk Decision Engine** — an LLM at temperature 0 (or a deterministic fallback
+   engine when no LLM is available) reasons over the dossier to decide SAR / EDD /
+   Dismiss, identifies which specific entities/connections are risky and why, and
+   emits a numeric confidence. See "AI Risk Decision Engine" below.
+7. **Network Annotation** — loops the decision back onto the persisted graph: writes
+   the engine's risky-entity/risky-edge findings onto the relevant nodes/edges,
+   additive to (never replacing) the pattern-participant highlighting already there.
+8. **LangGraph Conversational Copilot** — a **separate** graph from the pipeline above.
    Invoked on-demand per investigator query, after the pipeline graph has already run
    and persisted its results — natural-language querying over the case network.
-8. **Audit Trail** — logs every computation and decision. For modules 1-6, this is a
+9. **Audit Trail** — logs every computation and decision. For modules 1-7, this is a
    node-wrapper hook on the pipeline graph itself (see below), not a manual call each
    module has to remember to make.
 
@@ -108,8 +126,8 @@ mechanism.
 ## Pipeline Orchestration (LangGraph)
 
 **The whole case-processing flow — CASES trigger through entity consolidation,
-enrichment, pattern detection, network construction, risk scoring, and the AI
-recommendation — runs as one LangGraph `StateGraph`.** This is a deliberate
+enrichment, pattern detection, network construction, dossier assembly, and the AI
+risk decision — runs as one LangGraph `StateGraph`.** This is a deliberate
 architectural choice, not just an implementation detail of the copilot.
 
 ### Shared pipeline state
@@ -121,13 +139,14 @@ class PipelineState(TypedDict):
     case_id: str
     customer_id: str
     transactions: list[Transaction]
+    correspondent_transactions: list[CorrespondentTransaction]
     canonical_entities: list[CanonicalEntity]
     enrichment: dict[str, CounterpartyEnrichment]   # keyed by canonical_entity_id
     patterns: list[PatternRecord]
     graph_nodes: list[GraphNode]
     graph_edges: list[GraphEdge]
     network_summary: CaseNetworkSummary | None
-    score_breakdown: ScoreBreakdown | None
+    case_dossier: CaseDossier | None
     recommendation: AIRecommendation | None
 ```
 
@@ -156,26 +175,39 @@ pattern_detection
 network_construction
       │
       ▼
-risk_scoring
+network_intelligence_assembly
       │
       ▼
-ai_recommendation
+ai_risk_assessment
       │
-      ▼ (conditional edge: only if recommendation == "SAR")
+      ▼
+network_annotation
+      │
+      ▼ (conditional edge: only if recommendation.decision == "SAR")
 sar_filing
 ```
+
+Pattern detection and network construction stay deterministic data-gathering
+modules; `network_intelligence_assembly` bundles their output into one structured
+`CaseDossier` (no LLM, no scoring); `ai_risk_assessment` is the actual decision (an
+LLM at temperature 0, or the deterministic fallback engine); `network_annotation`
+loops the decision back onto the persisted graph.
 
 Mostly linear, but LangGraph earns its place over a plain function chain for two
 reasons specific to this pipeline:
 
 - **Conditional edges** — e.g. the `sar_filing` node only fires if
-  `ai_recommendation.decision == "SAR"`; EDD/Dismiss cases terminate one node earlier.
-  Hop-2 selective network expansion (per the Hop logic section above) is also naturally
-  a conditional/looping edge within `network_construction` rather than nested if-logic.
+  `ai_risk_assessment`'s resulting `recommendation.decision == "SAR"`; EDD/Dismiss
+  cases terminate one node earlier. Hop-2 selective network expansion (per the Hop
+  logic section above) is also naturally a conditional/looping edge within
+  `network_construction` rather than nested if-logic.
 - **Uniform observability** — every node's input/output state is inherently visible to
   LangGraph's execution trace. Wire `audit_trail` as a single callback attached to the
-  graph (fires after every node) instead of each of the 6 modules remembering to make
-  its own audit-write call. One central point, impossible to forget in a new module.
+  graph (fires after every node) instead of each module remembering to make its own
+  audit-write call. One central point, impossible to forget in a new module — and for
+  `network_intelligence_assembly`/`ai_risk_assessment` specifically, the full dossier
+  and full engine output are logged into `details`, giving a durable "what exactly was
+  shown to the model, and what it decided and why" audit record.
 
 ### Copilot is a second, independent graph
 
@@ -193,15 +225,18 @@ question re-runs entity consolidation and scoring, which is both wasteful and wr
 ```
 backend/
 ├── main.py                      # thin wiring layer — no business logic here, just routes/entrypoint
-├── seed.py                      # reads data/*.xlsx, writes the 4 base collections
+├── seed.py                      # reads data/*.xlsx, writes the 5 base collections
 ├── config/
-│   └── scoring_config.yaml      # all scoring weights, floors, decay factors, bands — see Scoring Engine section
+│   └── scoring_config.yaml      # fallback-engine weights/floors/decay/bands — see AI Risk Decision Engine section
+├── llm/
+│   └── client.py                 # shared OpenAI client wrapper — get_openai_client(), complete_structured() (temp 0)
 ├── models/                      # shared Pydantic v2 schemas — the single source of truth
-│   ├── base.py                  # Customer, Transaction, Case, Alert (mirrors the 4 base collections)
+│   ├── base.py                  # Customer, Transaction, CorrespondentTransaction, Case, Alert (mirrors the 5 base collections)
 │   ├── canonical_entity.py
 │   ├── graph.py                 # GraphNode, GraphEdge
 │   ├── pattern.py                # PatternRecord
-│   ├── scoring.py                # ScoreBreakdown
+│   ├── dossier.py                # CaseDossier and its nested Dossier* models — the AI Risk Decision Engine's input
+│   ├── scoring.py                # CaseNetworkSummary, AIRecommendation, LLMRiskDecision; ScoreBreakdown (fallback-engine-internal only)
 │   └── pipeline_state.py         # PipelineState — the shared state object passed between graph nodes
 ├── datastore/                   # ONLY place allowed to import sqlite3
 │   ├── client.py                 # SQLite connection singleton, schema, self-bootstrap
@@ -211,24 +246,25 @@ backend/
 │   ├── entity_consolidation/     # Fellegi-Sunter — populates canonical_entities
 │   ├── counterparty_enrichment/  # KYC/watchlist screening — populates counterparty_enrichment
 │   ├── pattern_detection/        # populates patterns, pattern_transaction_bridge
-│   ├── network_construction/     # populates network_graph_nodes, network_graph_edges
-│   ├── risk_scoring/             # populates case_network_summary
-│   └── ai_recommendation/        # populates ai_recommendations, sar_filings
+│   ├── network_construction/     # populates network_graph_nodes, network_graph_edges (incl. prior/cross-case links)
+│   ├── network_intelligence/     # assemble_dossier() — deterministic, no LLM; populates case_network_summary's structural facts
+│   ├── ai_risk_assessment/       # the decision: LLM (temp 0) or deterministic fallback; populates ai_recommendations, sar_filings
+│   └── risk_scoring/             # the deterministic FALLBACK engine only — called from ai_risk_assessment, not a pipeline node
 ├── pipeline_graph/               # the LangGraph StateGraph that IS the pipeline
-│   ├── state.py                  # PipelineState import/re-export
 │   ├── nodes.py                  # one node function per module, wraps modules/* logic
 │   ├── graph.py                  # StateGraph definition, edges (incl. conditional), compiled graph
 │   └── audit_hook.py             # single callback wired to every node -> audit_trail
 ├── copilot/                      # SEPARATE LangGraph — reads persisted results, never touches pipeline_graph
 │   └── graph.py
 ├── tests/
-│   ├── test_calibration.py       # the make calibrate target — band + structural assertions
+│   ├── test_calibration.py       # the make calibrate target — decision + structural assertions
 │   └── ...                       # one integration test per module boundary
 └── requirements.txt
 
 data/                             # source Excel files — read once, at seed time only
 ├── CUSTOMERS.xlsx
 ├── TRANSACTIONS.xlsx
+├── CORRESPONDENT_TRANSACTIONS.xlsx
 ├── CASES.xlsx
 └── ALERTS.xlsx
 ```
@@ -242,17 +278,21 @@ business logic.
 Six people will be touching this codebase semi-independently. To stop schema drift:
 
 - Every shared model lives in `backend/models/` — `CanonicalEntity`, `GraphNode`,
-  `GraphEdge`, `PatternRecord`, `ScoreBreakdown`, plus one model per base collection.
-  Every module imports from here. Nobody forks a local copy of a shared model.
+  `GraphEdge`, `PatternRecord`, `CaseDossier`, `AIRecommendation`, plus one model per
+  base collection. Every module imports from here. Nobody forks a local copy of a
+  shared model. (`ScoreBreakdown` and its nested classes still live in
+  `models/scoring.py` too, but are the deterministic fallback engine's internal
+  working data only — never persisted, never part of `PipelineState`.)
 - **Before modifying any shared function signature, Pydantic model, or collection
   schema, grep the codebase for every consumer of it and update them in the
   same change.** This is the single biggest defense against integration-day breakage
   across a part-time team.
 - Give each module an explicit "Downstream impact" note listing which other modules
   read its output — e.g. `canonical_entities` ripples into Pattern Detection (consumes
-  canonical IDs, not raw names), Risk Scoring (scores canonical entities), Copilot
-  (queries by canonical ID), and the `audit_hook` (logs every resolution decision
-  automatically via the pipeline graph, not a manual call inside the module).
+  canonical IDs, not raw names), Network Intelligence Assembly (assembles the dossier
+  from canonical entities), Copilot (queries by canonical ID), and the `audit_hook`
+  (logs every resolution decision automatically via the pipeline graph, not a manual
+  call inside the module).
 - Add one integration test per module boundary: seed → consolidate → build network for
   a known case, assert expected structure exists. One such test per demo case turns
   "should work" into an executable acceptance check — see the calibration table below.
@@ -261,24 +301,34 @@ Six people will be touching this codebase semi-independently. To stop schema dri
 
 ## Network Construction Details
 
-### Prior-case linkage (12-month lookback)
+### Prior-case linkage
 
-Two linkage levels, both config-driven (`prior_case_lookback_months: 12`, not a constant):
+Two linkage levels — both real, both implemented:
 
-- **Subject-level**: rows (from a `previous_case_history` collection, or a query
-  against `cases`) where the subject was the case subject.
-- **Network-level**: prior cases sharing any `canonical_entity_id` with the current
-  network, even when the case subject differs — this is what makes cross-case linkage
-  work. Must match on canonical entity ID, never on raw counterparty name, which is why
-  entity consolidation has to run first.
-- Disposition weights: `SAR_FILED = 1.0`, `ESCALATED = 0.7`, `DISMISSED = 0.1`.
-- Recency decay, linear from full weight to a quarter over the window:
-  `decay = 1 - 0.75 * (months_old / 12)`.
-- `contribution_points = 20 * disposition_weight * decay` — feeds the subject's entity
-  score for subject-level links, or the shared counterparty's entity score for
-  network-level links.
-- Render as a `GraphNode(entity_type=PRIOR_CASE)` connected via a dotted
-  `edge_kind="PRIOR_CASE_LINK"` edge.
+- **Subject-level**: other `cases` rows where the same customer was the subject
+  (`repository.list_cases_for_customer`).
+- **Network-level (cross-case)**: prior cases whose *already-persisted* network
+  shares any `canonical_entity_id` with the current case's counterparties, even when
+  the case subject differs entirely — `repository.list_prior_network_links` queries
+  `network_graph_nodes` across all other cases for a matching `canonical_entity_id`.
+  This is why `canonical_entities` persisting across cases (per its own model
+  docstring) matters: it's the join key. Requires the *other* case to have already
+  run through the pipeline at least once so its network is on disk — a case run
+  before any of its cross-case counterparts have been processed simply won't find
+  the link yet, the same way a human investigator wouldn't either.
+- `GraphNode(entity_type=PRIOR_CASE)` records **factual metadata only** — case
+  reference, investigator decision/status, which linkage level, and
+  `linked_entity_node_id` (the specific node in *this* case's own graph the link is
+  about: the subject for subject-level links, the specific shared counterparty for
+  network-level links) — connected via a dotted `edge_kind="PRIOR_CASE_LINK"` edge.
+  No scoring/decay formula lives in Network Construction anymore; the AI Risk
+  Decision Engine judges a prior-case link's materiality itself from these facts
+  (case disposition, recency, which entity) via the dossier's `prior_case_links`.
+  The old `contribution_points = 20 * disposition_weight * decay` formula (disposition
+  weights `SAR_FILED=1.0`/`ESCALATED=0.7`/`DISMISSED=0.1`, linear recency decay over
+  `prior_case_lookback_months: 12`) still exists, but only inside the deterministic
+  fallback engine (`backend/modules/risk_scoring/score.py`), computed from these same
+  facts when no LLM is available — see "AI Risk Decision Engine" below.
 
 ### Visibility tiers & history window
 
@@ -307,10 +357,80 @@ Two linkage levels, both config-driven (`prior_case_lookback_months: 12`, not a 
 
 ---
 
-## Scoring Engine
+## AI Risk Decision Engine
 
-All numbers live in `config/scoring_config.yaml`, versioned (`config_version:
-"v2-calibrated"`) — never hardcode weights in code.
+**There is no deterministic composite-score formula deciding SAR/EDD/Dismiss
+anymore.** The decision is made by an LLM (temperature 0) given the full
+`CaseDossier` — or by a deterministic fallback engine, reusing the platform's
+original formula-based scoring, when no `OPENAI_API_KEY` is configured. Both paths
+emit the exact same `AIRecommendation` shape; nothing downstream needs to know which
+one ran except via `model_used`.
+
+### The dossier — what the engine sees
+
+`backend/modules/network_intelligence/assemble.py::assemble_dossier(...)` is pure,
+deterministic, no LLM — it bundles, per case:
+- Every individually-visible entity (subject, Tier-1/Tier-2 counterparties): hop
+  distance, visibility tier, party type (individual/corporate/bank), KYC status,
+  sanctions/PEP(tier)/adverse-media/internal-watchlist/FATF flags, pattern
+  participation, and **that entity's own transaction line items** (narrative text,
+  amount, date, per-transaction flags) — not just an aggregate count, so a benign
+  explanation is never invisible to the engine just because no pattern fired.
+  Supernode-collapsed entities stay aggregate-only by design (member count +
+  aggregate amount) — that's the entire point of collapsing routine noise.
+- Every edge: kind, transaction count/total amount, and its **transfer window**
+  (first/last underlying transaction date).
+- Every detected pattern, expanded inline with its **full participant entity
+  detail** and its **individual underlying transactions** — never just labels/IDs
+  the model would have to cross-reference.
+- Every prior-case link (subject- and network-level/cross-case), with case
+  reference, disposition, recency, and which specific entity the link is about.
+- DRA alert narratives and the case's own trigger score/driver.
+
+The dossier's full JSON is written into the `network_intelligence_assembly` audit
+trail entry — the durable "what exactly was shown to the model" record.
+
+### The decision
+
+`backend/modules/ai_risk_assessment/assess.py::make_assessment(...)`:
+1. If `OPENAI_API_KEY` is configured: calls the LLM with the dossier as structured
+   JSON, **temperature 0**, using structured-output parsing against `LLMRiskDecision`
+   (decision, confidence, a 0-100 self-assessed `ai_risk_score` for gauge
+   visualization only — never a formula, purely descriptive — overall risk level,
+   an executive summary, key evidence bullets, and the specific `risky_entities`/
+   `risky_edges` it identified with a rationale for each, keyed by `node_id`/
+   `edge_id`). System prompt instructs the model to ground every claim strictly in
+   the dossier (never invent a fact) and to weigh isolated signals against
+   corroboration before escalating (a single fully-explained, uncorroborated signal
+   is ordinarily Dismiss-worthy; SAR requires clear corroboration — a
+   DRA-corroborated pattern, a hard hit at hop≤1, or multiple converging signals).
+2. On any failure (or no API key), falls back to
+   `backend/modules/risk_scoring/score.py` — the platform's original deterministic
+   formula engine (entity/hop-decay/structure/composite scoring, unchanged, still
+   config-driven from `config/scoring_config.yaml`) — then translates its
+   `ScoreBreakdown` into the identical `AIRecommendation` shape the LLM would have
+   produced (risky entities/edges synthesized from non-zero contribution rows, key
+   evidence from the breakdown lines). This keeps CI and offline dev fully
+   deterministic and reproducible without ever calling out to a network.
+3. **Compliance guardrail, applied uniformly regardless of which path ran**: a
+   sanctions or PEP-tier1 hit at hop≤1 forces at least EDD, never Dismiss — the one
+   non-negotiable floor kept from the old scoring config's `overrides` list
+   (`MIN_EDD_SANCTIONS_HOP1`/`MIN_EDD_PEP_TIER1_HOP1`), logged to
+   `AIRecommendation.overrides_triggered`.
+
+### Loop-back — Network Annotation
+
+`network_annotation` (a pipeline node, not part of `assess.py`) reads
+`risky_entities`/`risky_edges` off the resulting `AIRecommendation` and writes
+`llm_risk_level`/`llm_rationale` onto exactly those `GraphNode`/`GraphEdge` rows —
+additive on top of `pattern_participant` (never replacing it), so a detected
+pattern's participants stay pre-highlighted regardless of what the engine
+separately flags.
+
+### Fallback engine's config (used only when no LLM is available)
+
+`config/scoring_config.yaml`, versioned (`config_version: "v2-calibrated"`) — never
+hardcode weights in code:
 
 ```yaml
 weights: { w1_subject: 0.25, w2_max_contribution: 0.30, w3_top3_mean: 0.15, w4_structure: 0.30 }
@@ -338,80 +458,78 @@ structure:
   cap: 100
 case_bonuses: { sanctions_hop_le_1: 25, pep_tier1_hop_le_1: 15 }
 bands: { sar_min: 65, edd_min: 40 }   # SAR >= 65, EDD 40-64, DISMISS < 40
-overrides: [MIN_EDD_SANCTIONS_HOP1, MIN_EDD_PEP_TIER1_HOP1]
 prior_case_lookback_months: 12
 history_lookback_months: 6
 hop2_expansion_threshold: 50
 ```
 
-**Formulas:**
+**Fallback formulas** (unchanged from the platform's original design, now
+secondary):
 - **Level 1 — Entity score (0-100):** `entity_score = min(100, Σ signal contributions)`.
   Signals are additive except sanctions, which sets a floor of 90 rather than adding.
 - **Level 2 — Network-adjusted contribution:**
   `contribution = max(entity_score * 0.6**hop, hard_flag_floor if hard-flagged else 0)`.
   Decay-exempt entities (sanctions at hop ≤ 1, pattern participants) take the full
-  `entity_score` with no hop decay — this matters: without the exemption, hop-distance
-  decay can pull a genuine sanctions hit below the SAR band, which is a modelling bug,
-  not a feature.
+  `entity_score` with no hop decay.
 - **Structure score (0-100):**
   `min(100, max_pattern_weight + 0.5 * Σ(other pattern weights) + dra_corroboration + dra_score * 15)`.
-  DRA typology tags are layered on top as corroboration, never recomputed — DRA is an
-  input, not something this engine re-derives.
-- **Level 3 — Composite case score:**
+- **Composite:**
   `composite = w1*subject_entity_score + w2*max_contribution + w3*top3_mean_contribution + w4*structure_score + Σ case_bonuses`,
-  clamped to 100. Max + mean-of-top-3 (not a plain average) is deliberate: one
-  sanctioned counterparty among many clean ones must dominate the score, but breadth of
-  risk should still register — a plain mean dilutes a single hard hit, a pure max
-  ignores breadth entirely.
-- **Bands:** SAR ≥ 65, EDD 40-64, Dismiss < 40. (Originally 75/45 — recalibrated after
-  the fixture run showed 75 was unreachable for pattern-driven cases; see below.)
-- **Every computation emits a full `ScoreBreakdown`** (per-signal contributions,
-  weights applied, decay factors, floors triggered) — persist to `audit_trail`, and the
-  AI Recommendation Engine's narrative must cite it directly, not paraphrase around it.
+  clamped to 100, banded at `sar_min: 65` / `edd_min: 40`. This composite becomes
+  `AIRecommendation.ai_risk_score` and the band becomes `decision` when this path runs.
 
-### Acceptance criteria for the two seeded cases
+### Acceptance criteria for the three seeded cases
 
-**The composite score is never hardcoded anywhere — it is always the live output of
-running the Scoring Engine formulas above against whatever is in the local datastore
-at the time.**
-Thresholds (`sar_min: 65`, `edd_min: 40`) live only in `scoring_config.yaml`. Nothing
-in this file, in tests, or in seed data should assert a specific composite number
-(e.g. "77.50") as an expected value — that number is only ever correct for one exact
-snapshot of inputs, and asserting it invites tuning the config to hit a number instead
-of trusting the formula.
+**The decision is never hardcoded anywhere — it is always the live output of the AI
+Risk Decision Engine (LLM or fallback) reasoning over whatever is in the local
+datastore at the time.** Nothing in this file, in tests, or in seed data should
+assert a specific `ai_risk_score`/confidence as an expected value — those numbers
+are only ever correct for one exact snapshot of inputs (and, for the LLM path, one
+exact model), and asserting them invites tuning prompts/config to hit a number
+instead of trusting the engine's reasoning.
 
-What we're actually validating is **intent**: the two seeded cases were built to
-demonstrate opposite ends of the SAR/EDD/Dismiss range, and the pipeline should recover
-that intent from the data alone — not from anything told to it about the case.
+What we're actually validating is **intent**: the three seeded cases were built to
+demonstrate distinct points on the SAR/EDD/Dismiss range, and the pipeline should
+recover that intent from the data alone — not from anything told to it about the
+case. Because the primary decision path is a genuinely reasoning LLM rather than a
+fixed formula, the *exact* band on a marginal case can reasonably shift by one notch
+(e.g. Dismiss↔EDD on a case with no corroborating signal) without that being a
+regression — see the table's "Never" column for what must always hold regardless.
 
-| case_id | Data was built to demonstrate | Expected band | Why (structural facts present in the seed data) |
+| case_id | Data was built to demonstrate | Never | Why (structural facts present in the seed data) |
 |---|---|---|---|
-| CASE-2026-00422 (C002) | The network engine catching a sophisticated, hidden pattern | **SAR** | 3-edge circular flow: subject → CE-Crestline → CE-Bluepeak → subject, closing within 9 days with 4.08% value decay and generic/no trade documentation; "Crestline Global FZE" and "CRESTLINE GLBL FZE LLC" only resolve to one canonical entity if the consolidator runs correctly |
-| CASE-2026-00440 (C010) | The engine correctly clearing noise instead of over-flagging | **DISMISS** | Single regulated, verified counterparty (probate solicitor); Tier-1 nodes ≤ 5; one supernode collapsing 240 routine low-value transactions ($61,300 aggregate); zero patterns; zero watchlist hits |
+| CASE-2026-00422 (C002) | The engine catching a sophisticated, hidden pattern | **Dismiss** | 3-edge circular flow: subject → CE-Crestline → CE-Bluepeak → subject, closing within 9 days with 4.08% value decay and generic/no trade documentation; "Crestline Global FZE" and "CRESTLINE GLBL FZE LLC" only resolve to one canonical entity if the consolidator runs correctly |
+| CASE-2026-00440 (C010) | The engine correctly clearing noise instead of over-flagging | **SAR** | Single regulated, verified counterparty (probate solicitor) with a fully explanatory narrative; Tier-1 nodes ≤ 5; one supernode collapsing 240 routine low-value transactions ($61,300 aggregate); zero patterns; zero watchlist hits. (A cautious engine may reasonably ask for a light EDD touch on the first-time high-value transfer even so — that's a legitimate judgment call, not over-flagging; a SAR filing with nothing to corroborate it would be.) |
+| CASE-2026-00458 (C011) | Correspondent-revealed round-trip + a Direct-tier PEP payment + real network-level (cross-case) linkage — the capability this redesign added | **Dismiss** | Veridian Commodities Ltd → Nordholm Trading OU → [hidden correspondent leg] → Falkstone Resources DMCC → Veridian; a direct payment to Dmitri Volkov (Direct PEP, hop≤1 — the compliance guardrail alone already forbids Dismiss here); "Falkstone Resources DMCC" is also a real counterparty of CASE-2025-08812's subject (a different customer entirely) — only discoverable once that case's network has been persisted, exactly the "persists across cases" architecture this file already documented |
 
 **Test as behavior, not arithmetic:**
-1. Run the full pipeline end-to-end on the seeded data for both cases.
-2. Assert the resulting `investigator_decision`/band matches the table above (SAR / Dismiss).
+1. Run the full pipeline end-to-end on the seeded data for all three cases (C011
+   requires CASE-2025-08812 to have been run first, so its network is on disk for
+   cross-case discovery).
+2. Assert the resulting `AIRecommendation.decision` never lands on the "Never" column
+   above, and that the compliance-guardrail-relevant hard facts hold (PEP-tier1 at
+   hop≤1 present for C011).
 3. Assert the structural facts hold (cycle exists and is DRA-corroborated for C002;
    supernode `member_count == 240` for C010; entity consolidation collapsed the two
-   Crestline name variants into one `canonical_entity_id`).
-4. Do **not** assert the composite score itself. If a future config change moves it
-   from, say, 77.5 to 71.2 but it's still ≥ 65, the test should still pass — the band
-   and the structural facts are what matter for the demo, not the decimal.
+   Crestline name variants into one `canonical_entity_id`; `cross_case_link_count >= 1`
+   and the shared-entity label mentions Falkstone for C011).
+4. Do **not** assert the exact decision, `ai_risk_score`, or confidence. If a prompt
+   or model change shifts a marginal case by one notch but the "Never" constraint and
+   structural facts still hold, the test should still pass.
 
-Wire this as a `make calibrate` target that prints the live computed score alongside
-the pass/fail band+structure check — useful to *watch* during development, but never to
-assert against directly.
+Wire this as a `make calibrate` target that prints the live decision (and which engine
+produced it — `model_used`) alongside the pass/fail checks — useful to *watch* during
+development, but never to assert against directly.
 
 ---
 
 ## Base Collections — Seeded from Excel
 
-These four collections are seeded once from `data/*.xlsx` and are the starting point.
+These five collections are seeded once from `data/*.xlsx` and are the starting point.
 Everything else in the "Low-Level Runtime Collections" section below is *derived* from
 these at pipeline execution time — do not seed those from Excel.
 
-### 1. CASES (37 fields)
+### 1. CASES (38 fields — added `prev_case_flag`; `customer_lifetime_cases`/`customer_lifetime_sars` loosened to nullable)
 
 | # | Field | Type | Nullable | Description |
 |---|---|---|---|---|
@@ -447,18 +565,19 @@ these at pipeline execution time — do not seed those from Excel.
 | 30 | investigator_decision | string | Yes | SAR / EDD / Dismiss / Pending |
 | 31 | case_disposition | string | Yes | Final outcome narrative |
 | 32 | sar_reference_number | string | Yes | Populated only if a SAR was filed |
-| 33 | customer_lifetime_cases | int | No | Total cases ever raised for this customer |
-| 34 | customer_lifetime_sars | int | No | Total SARs ever filed for this customer |
+| 33 | customer_lifetime_cases | int | **Yes** | Total cases ever raised for this customer — column absent from the current seed sheet entirely; relaxed to nullable rather than fabricating a value |
+| 34 | customer_lifetime_sars | int | **Yes** | Total SARs ever filed for this customer — column present but blank on every current seed row |
 | 35 | previous_case_id | string | Yes | Most recent prior case for this customer |
-| 36 | created_at | datetime | No | |
-| 37 | last_updated_at | datetime | No | |
+| 36 | prev_case_flag | bool | Yes | Whether `previous_case_id` denotes a real linked case. Captured for data fidelity only — not wired into any linkage logic; `list_cases_for_customer` already finds all of a customer's other cases regardless of this flag |
+| 37 | created_at | datetime | No | |
+| 38 | last_updated_at | datetime | No | |
 
 **Design note:** network-derived signals (watchlist hits, pattern flags, composite
 score, AI recommendation) are deliberately *not* on this collection — they don't exist
 at case-creation time. They live on `case_network_summary` and `ai_recommendations`
 (runtime collections below), populated later in the pipeline.
 
-### 2. TRANSACTIONS (69 fields)
+### 2. TRANSACTIONS (70 fields)
 
 Counterparty fields sit flat on each transaction exactly as received in the payment
 message (raw, unenriched) — enrichment lives separately in the runtime
@@ -535,8 +654,46 @@ message (raw, unenriched) — enrichment lives separately in the runtime
 | 67 | source_system | string | No | SWIFT_GPI / FASTER_PAYMENTS / CORE_BANKING |
 | 68 | created_at | datetime | No | |
 | 69 | last_updated_at | datetime | No | |
+| 70 | has_correspondent_leg | bool | No | True when a matching row exists in `correspondent_transactions` carrying the TRUE originator/beneficiary of this leg (only known via SWIFT gpi cover-payment tracking, not visible on this row's own `cpy_*` fields) |
 
-### 3. ALERTS (18 fields)
+### 3. CORRESPONDENT_TRANSACTIONS (25 fields)
+
+One row per transaction flagged `has_correspondent_leg=True` on `transactions`,
+revealing the true originator/beneficiary of a correspondent/cover payment leg that
+HSBC does not see as an ordinary transaction row (the intermediate party is
+typically not an HSBC customer) — only visible via SWIFT gpi cover-payment tracking.
+This is how a circular flow like C002's Crestline → Bluepeak hop, or C011's Nordholm
+→ Falkstone hop, becomes detectable at all.
+
+| # | Field | Type | Nullable | Description |
+|---|---|---|---|---|
+| 1 | correspondent_txn_id | string | No | Primary key |
+| 2 | source_transaction_id | string | No | FK → transactions (the flagged leg this reveals) |
+| 3 | pattern_id | string | Yes | Seed-time hint only — patterns are generated at pipeline runtime, never trusted as a real FK |
+| 4 | swift_uetr | string | Yes | SWIFT gpi unique end-to-end transaction reference |
+| 5 | originator_name | string | No | True originator, as revealed by correspondent banking data |
+| 6 | originator_account_number | string | Yes | Masked |
+| 7 | originator_bank_bic | string | Yes | |
+| 8 | originator_bank_name | string | Yes | |
+| 9 | originator_bank_country | string | Yes | |
+| 10 | originator_canonical_entity_id | string | Yes | Seed-time hint only — **not a trustworthy FK**; every consumer must re-resolve `originator_name` through entity consolidation like any other raw counterparty mention |
+| 11 | beneficiary_name | string | No | True beneficiary |
+| 12 | beneficiary_account_number | string | Yes | Masked |
+| 13 | beneficiary_bank_bic | string | Yes | |
+| 14 | beneficiary_bank_name | string | Yes | |
+| 15 | beneficiary_bank_country | string | Yes | |
+| 16 | beneficiary_canonical_entity_id | string | Yes | Same caveat as field 10 |
+| 17 | transaction_date | date | No | |
+| 18 | transaction_amount | decimal | No | |
+| 19 | transaction_currency | string | No | |
+| 20 | amount_usd | decimal | No | |
+| 21 | swift_message_type | string | Yes | Typically MT202COV |
+| 22 | transaction_narrative | string | Yes | |
+| 23 | visibility_reason | string | Yes | e.g. `CORRESPONDENT_COVER_BOTH_LEGS_HSBC` |
+| 24 | belongs_to_pattern | bool | No | |
+| 25 | created_at | datetime | No | |
+
+### 4. ALERTS (18 fields)
 
 One row per DRA alert. A case can — and typically does — have more than one alert.
 
@@ -561,7 +718,7 @@ One row per DRA alert. A case can — and typically does — have more than one 
 | 17 | rule_description | string | No | |
 | 18 | created_at | datetime | No | |
 
-### 4. CUSTOMERS (78 fields)
+### 5. CUSTOMERS (78 fields)
 
 Covers both Individual and Corporate customers in a single collection — corporate-only
 fields (43-78) are null for individuals, and individual-only fields (4-14) are null for
@@ -669,12 +826,12 @@ each depends on the one(s) above it:
 | 2 | `counterparty_enrichment` | Counterparty Discovery & Enrichment | Per canonical entity: KYC/watchlist screening results, HSBC-internal vs external classification, World-Check-style hits |
 | 3 | `patterns` | Pattern Detection | One row per detected multi-transaction pattern (structuring, circular flow, pass-through layering, etc.) |
 | 4 | `pattern_transaction_bridge` | Pattern Detection | Many-to-many link: which transactions belong to which pattern, with role (Initiator / Hop_1 / Continuation / Completion) |
-| 5 | `network_graph_nodes` | Network Construction | Every node in the graph — subject, 1st/2nd hop counterparties, visibility tier (Tier 1 visible / Tier 2 collapsed supernode) |
-| 6 | `network_graph_edges` | Network Construction | Every edge — transaction/KYC/watchlist links, aggregated where parallel |
-| 7 | `case_network_summary` | Risk Scoring | Network-level signals (watchlist hit counts, circular_flow_flag, etc.) and the composite case score — populated only after the network is built, deliberately absent from CASES at creation time |
-| 8 | `ai_recommendations` | AI Recommendation Engine | SAR / EDD / Dismiss decision, narrative, confidence, full score breakdown |
-| 9 | `sar_filings` | AI Recommendation Engine / investigator review | Only created when decision = SAR — the regulatory filing record (filing status, narrative, supporting transactions/entities, jurisdiction, regulator) |
-| 10 | `audit_trail` | Every module | Full log of every computation and decision, for explainability and compliance review |
+| 5 | `network_graph_nodes` | Network Construction, then Network Annotation | Every node in the graph — subject, 1st/2nd hop counterparties, prior-case links, visibility tier (Tier 1 visible / Tier 2 collapsed supernode); `llm_risk_level`/`llm_rationale` added by Network Annotation, additive over `pattern_participant` |
+| 6 | `network_graph_edges` | Network Construction, then Network Annotation | Every edge — transaction/KYC/watchlist/prior-case links, aggregated where parallel, each carrying its transfer window (`first_transaction_date`/`last_transaction_date`); `llm_risk_level`/`llm_rationale` added by Network Annotation |
+| 7 | `case_network_summary` | Network Intelligence Assembly | Objective structural facts only (watchlist hit count, pattern-type flags, tier counts, `prior_case_link_count`, `cross_case_link_count`) — no score, no band; populated only after the network is built, deliberately absent from CASES at creation time |
+| 8 | `ai_recommendations` | AI Risk Decision Engine | SAR / EDD / Dismiss decision, confidence, self-assessed `ai_risk_score` (visualization only), executive summary, key evidence, and the specific `risky_entities`/`risky_edges` identified with a rationale each — from the LLM (temperature 0) or the deterministic fallback engine |
+| 9 | `sar_filings` | AI Risk Decision Engine / investigator review | Only created when decision = SAR — the regulatory filing record (filing status, narrative, supporting transactions/entities, jurisdiction, regulator) |
+| 10 | `audit_trail` | Every module | Full log of every computation and decision, for explainability and compliance review — the `network_intelligence_assembly` entry carries the full `CaseDossier` JSON (what was shown to the model) and the `ai_risk_assessment` entry carries the full decision output (what it decided and why) |
 
 **Rule:** base seeding code must never create or touch these ten collections — they are
 strictly runtime output, written only by pipeline modules as a case executes.

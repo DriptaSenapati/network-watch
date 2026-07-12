@@ -11,9 +11,15 @@ import { Dialog } from "@/components/feedback/Dialog";
 import { Select } from "@/components/forms/Select";
 import { ScoreGauge } from "@/components/domain-scoring/ScoreGauge";
 import { RiskBadge } from "@/components/domain-scoring/RiskBadge";
-import { buildCompositeNarrative, humanize, round1 } from "@/lib/scoreNarrative";
+import { buildCompositeNarrative } from "@/lib/scoreNarrative";
 import { formatDateTime } from "@/lib/date";
-import type { AIRecommendationRecord, CaseNetworkSummaryRecord, PatternRecord } from "@/lib/db/types";
+import type { AIRecommendationRecord, CaseNetworkSummaryRecord, PatternRecord, RiskLevel } from "@/lib/db/types";
+
+const RISK_LEVEL_TONE: Record<RiskLevel, "sar" | "edd" | "dismiss"> = {
+  High: "sar",
+  Medium: "edd",
+  Low: "dismiss",
+};
 
 const REASON_CODES = [
   { label: "False positive — known pattern", value: "FALSE_POSITIVE" },
@@ -102,10 +108,8 @@ export function AIInsightsView({
     }
   }
 
-  const sb = summary?.score_breakdown;
-  const nonSubjectRows = (sb?.entity_breakdowns ?? []).filter((eb) => eb.hop > 0);
-  const topEntities = [...nonSubjectRows].sort((a, b) => b.contribution - a.contribution).slice(0, 3);
-  const subjectRow = sb?.entity_breakdowns.find((eb) => eb.hop === 0);
+  const topEntities = recommendation.risky_entities.slice(0, 5);
+  const riskyEdges = recommendation.risky_edges.slice(0, 5);
 
   return (
     <div style={{ padding: 28, maxWidth: 860, display: "flex", flexDirection: "column", gap: 20 }}>
@@ -116,10 +120,10 @@ export function AIInsightsView({
         </div>
       </div>
 
-      {/* Headline: decision + confidence + composite */}
+      {/* Headline: decision + confidence + AI risk score */}
       <Card>
         <div style={{ display: "flex", gap: 24, alignItems: "center", flexWrap: "wrap" }}>
-          {sb && <ScoreGauge score={sb.composite_score} band={sb.band} size={92} label="" />}
+          <ScoreGauge score={recommendation.ai_risk_score} band={recommendation.decision} size={92} label="" />
           <div style={{ flex: 1, minWidth: 260 }}>
             <div style={{ display: "flex", alignItems: "center", gap: 12, marginBottom: 8, flexWrap: "wrap" }}>
               <RiskBadge decision={recommendation.decision} confidence={recommendation.confidence} size="lg" />
@@ -128,44 +132,61 @@ export function AIInsightsView({
               </span>
             </div>
             <div style={{ fontSize: "var(--text-base)", lineHeight: "var(--leading-relaxed)", color: "var(--ink-black)" }}>
-              {sb ? buildCompositeNarrative(sb) : "Score breakdown not available for this case."}
+              {buildCompositeNarrative(recommendation)}
             </div>
+            {summary && (
+              <div style={{ display: "flex", gap: 16, marginTop: 10, fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
+                <span>{summary.watchlist_hit_count} watchlist hit{summary.watchlist_hit_count === 1 ? "" : "s"}</span>
+                <span>{summary.tier1_node_count} Tier-1 entities</span>
+                {summary.prior_case_link_count > 0 && <span>{summary.prior_case_link_count} prior-case link{summary.prior_case_link_count === 1 ? "" : "s"}</span>}
+                {summary.cross_case_link_count > 0 && <span>{summary.cross_case_link_count} cross-case link{summary.cross_case_link_count === 1 ? "" : "s"}</span>}
+              </div>
+            )}
           </div>
         </div>
       </Card>
 
-      {/* Evidence: subject + top contributing entities */}
-      {sb && (
+      {/* Evidence: key evidence bullets the engine cited */}
+      {recommendation.key_evidence.length > 0 && (
         <Card>
-          <SectionTitle icon="users">Evidence — Who Drove This Score</SectionTitle>
-          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-            {subjectRow && (
-              <EvidenceRow
-                label={`${labelById[subjectRow.canonical_entity_id] ?? "Subject"} (Subject)`}
-                score={subjectRow.entity_score}
-                contribution={subjectRow.contribution}
-                topSignal={topSignalLabel(subjectRow.signals)}
-              />
-            )}
-            {topEntities.length === 0 ? (
-              <div style={{ fontSize: "var(--text-sm)", color: "var(--text-secondary)" }}>No counterparty carried a meaningful contribution.</div>
-            ) : (
-              topEntities.map((eb) => (
-                <EvidenceRow
-                  key={eb.canonical_entity_id}
-                  label={`${labelById[eb.canonical_entity_id] ?? eb.canonical_entity_id} (Hop ${eb.hop})`}
-                  score={eb.entity_score}
-                  contribution={eb.contribution}
-                  topSignal={topSignalLabel(eb.signals)}
-                />
-              ))
-            )}
+          <SectionTitle icon="sparkles">Key Evidence</SectionTitle>
+          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+            {recommendation.key_evidence.map((e, i) => (
+              <div key={i} style={{ fontSize: "var(--text-sm)", color: "var(--grey-800)", display: "flex", gap: 8 }}>
+                <span style={{ color: "var(--text-secondary)" }}>—</span>
+                {e}
+              </div>
+            ))}
           </div>
-          <Link href={`/cases/${caseId}/score`} style={{ display: "inline-flex", alignItems: "center", gap: 4, marginTop: 10, fontSize: "var(--text-xs)", fontWeight: 600, color: "var(--brand-red)", textDecoration: "none" }}>
-            View full score breakdown <Icon name="chevron-right" size={12} color="var(--brand-red)" />
-          </Link>
         </Card>
       )}
+
+      {/* Evidence: specific entities/edges the engine flagged as risky */}
+      <Card>
+        <SectionTitle icon="users">Evidence — Flagged Entities &amp; Connections</SectionTitle>
+        {topEntities.length === 0 && riskyEdges.length === 0 ? (
+          <div style={{ fontSize: "var(--text-sm)", color: "var(--text-secondary)" }}>
+            No specific entity or connection was individually flagged as risky.
+          </div>
+        ) : (
+          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+            {topEntities.map((re) => (
+              <RiskyRow
+                key={re.node_id}
+                label={labelById[re.node_id] ?? labelById[re.canonical_entity_id ?? ""] ?? re.node_id}
+                level={re.risk_level}
+                rationale={re.rationale}
+              />
+            ))}
+            {riskyEdges.map((re) => (
+              <RiskyRow key={re.edge_id} label="Connection" level={re.risk_level} rationale={re.rationale} />
+            ))}
+          </div>
+        )}
+        <Link href={`/cases/${caseId}/score`} style={{ display: "inline-flex", alignItems: "center", gap: 4, marginTop: 10, fontSize: "var(--text-xs)", fontWeight: 600, color: "var(--brand-red)", textDecoration: "none" }}>
+          View full case dossier &amp; evidence <Icon name="chevron-right" size={12} color="var(--brand-red)" />
+        </Link>
+      </Card>
 
       {/* Evidence: patterns */}
       <Card>
@@ -262,22 +283,16 @@ export function AIInsightsView({
   );
 }
 
-function topSignalLabel(signals: { signal: string; points: number; detail: string | null }[]): string | null {
-  if (signals.length === 0) return null;
-  const top = [...signals].sort((a, b) => b.points - a.points)[0];
-  return `${humanize(top.signal)} (+${Math.round(top.points)})`;
-}
-
-function EvidenceRow({ label, score, contribution, topSignal }: { label: string; score: number; contribution: number; topSignal: string | null }) {
+function RiskyRow({ label, level, rationale }: { label: string; level: RiskLevel; rationale: string }) {
   return (
-    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, padding: "8px 0", borderBottom: "1px solid var(--border-default)" }}>
+    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 10, padding: "8px 0", borderBottom: "1px solid var(--border-default)" }}>
       <div style={{ minWidth: 0 }}>
-        <div style={{ fontSize: "var(--text-sm)", fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{label}</div>
-        {topSignal && <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>{topSignal}</div>}
+        <div style={{ fontSize: "var(--text-sm)", fontWeight: 600 }}>{label}</div>
+        <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)", marginTop: 2 }}>{rationale}</div>
       </div>
-      <div style={{ fontSize: "var(--text-sm)", fontWeight: 700, fontVariantNumeric: "tabular-nums", flexShrink: 0 }}>
-        {Math.round(score)} → {round1(contribution)}
-      </div>
+      <Badge tone={RISK_LEVEL_TONE[level]} size="sm">
+        {level}
+      </Badge>
     </div>
   );
 }

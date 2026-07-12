@@ -51,6 +51,7 @@ def ingest_case(
     return PipelineState(
         case_id=case.case_id,
         customer_id=customer.customer_id,
+        case_status=case.case_status,
         transactions=windowed,
         correspondent_transactions=correspondent_legs,
         canonical_entities=[],
@@ -59,6 +60,6 @@ def ingest_case(
         graph_nodes=[],
         graph_edges=[],
         network_summary=None,
-        score_breakdown=None,
+        case_dossier=None,
         recommendation=None,
     )

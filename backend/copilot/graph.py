@@ -7,12 +7,12 @@ consolidation or scoring, only read what was already decided.
 """
 from __future__ import annotations
 
-import os
 from typing import Optional, TypedDict
 
 from langgraph.graph import END, StateGraph
 
 from backend.datastore import repository
+from backend.llm.client import DEFAULT_MODEL, get_openai_client
 
 
 class CopilotState(TypedDict):
@@ -39,7 +39,6 @@ def _build_context_text(case_id: str) -> str:
         f"DRA trigger score: {case.dra_trigger_score} ({case.dra_trigger_score_band})",
     ]
     if summary:
-        lines.append(f"Composite score: {summary.composite_score:.2f}, band: {summary.band}")
         lines.append(
             f"Network signals: watchlist_hits={summary.watchlist_hit_count}, "
             f"circular_flow={summary.circular_flow_flag}, structuring={summary.structuring_flag}, "
@@ -48,20 +47,30 @@ def _build_context_text(case_id: str) -> str:
         )
         lines.append(
             f"Graph: tier1_nodes={summary.tier1_node_count}, "
-            f"tier2_supernodes={summary.tier2_supernode_count}, prior_case_links={summary.prior_case_link_count}"
+            f"tier2_supernodes={summary.tier2_supernode_count}, prior_case_links={summary.prior_case_link_count}, "
+            f"cross_case_links={summary.cross_case_link_count}"
         )
     if recommendation:
-        lines.append(f"AI recommendation: {recommendation.decision} (confidence {recommendation.confidence})")
-        lines.append(f"Recommendation narrative: {recommendation.narrative}")
+        lines.append(
+            f"AI decision: {recommendation.decision} (confidence {recommendation.confidence}, "
+            f"AI risk score {recommendation.ai_risk_score}, overall risk {recommendation.overall_risk_level})"
+        )
+        lines.append(f"Executive summary: {recommendation.executive_summary}")
+        for evidence in recommendation.key_evidence:
+            lines.append(f"Evidence: {evidence}")
     for p in patterns:
         lines.append(f"Pattern {p.pattern_type} (weight {p.pattern_weight}): {p.description}")
     for n in nodes:
         lines.append(
             f"Node [{n.entity_type}] {n.label} hop={n.hop} tier={n.visibility_tier} "
-            f"watchlist={n.watchlist_flags} pattern_participant={n.pattern_participant}"
+            f"watchlist={n.watchlist_flags} pattern_participant={n.pattern_participant} "
+            f"llm_risk_level={n.llm_risk_level}"
         )
     for e in edges:
-        lines.append(f"Edge {e.source_node_id} -> {e.target_node_id} ({e.edge_kind}): {e.txn_count} txns, ${e.total_amount_usd:,.0f}")
+        lines.append(
+            f"Edge {e.source_node_id} -> {e.target_node_id} ({e.edge_kind}): {e.txn_count} txns, "
+            f"${e.total_amount_usd:,.0f}, llm_risk_level={e.llm_risk_level}"
+        )
 
     return "\n".join(lines)
 
@@ -71,12 +80,10 @@ def build_context_node(state: CopilotState) -> dict:
 
 
 def _answer_via_openai(question: str, context_text: str) -> Optional[str]:
-    api_key = os.environ.get("OPENAI_API_KEY")
-    if not api_key:
+    client = get_openai_client()
+    if client is None:
         return None
     try:
-        from openai import OpenAI
-        client = OpenAI(api_key=api_key)
         prompt = (
             "You are an AML investigator's AI assistant. Answer the investigator's question "
             "using ONLY the case data below — do not invent facts, and do not recompute "
@@ -84,7 +91,7 @@ def _answer_via_openai(question: str, context_text: str) -> Optional[str]:
             f"Case data:\n{context_text}\n\nQuestion: {question}"
         )
         response = client.chat.completions.create(
-            model="gpt-4o-mini",
+            model=DEFAULT_MODEL,
             messages=[{"role": "user", "content": prompt}],
             temperature=0.2,
             max_tokens=400,

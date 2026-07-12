@@ -2,10 +2,8 @@ import { listGraphNodesForCase, listGraphEdgesForCase, getEntityDetail } from "@
 import { listTransactionsByCounterpartyName, listTransactionsByIds } from "@/lib/db/transactions";
 import { listCorrespondentLegsByIds } from "@/lib/db/correspondentTransactions";
 import { listPatternsForCase } from "@/lib/db/patterns";
-import { getCaseNetworkSummary } from "@/lib/db/scoring";
 import { getCaseWithCustomer } from "@/lib/db/cases";
 import { NetworkGraphView, type NodeDetail } from "@/components/screens/NetworkGraphView";
-import type { EntityScoreBreakdown } from "@/lib/db/types";
 
 export default async function NetworkGraphPage({
   params,
@@ -16,11 +14,10 @@ export default async function NetworkGraphPage({
 }) {
   const { caseId } = await params;
   const { pattern } = await searchParams;
-  const [nodes, edges, patterns, summary, caseWithCustomer] = await Promise.all([
+  const [nodes, edges, patterns, caseWithCustomer] = await Promise.all([
     listGraphNodesForCase(caseId),
     listGraphEdgesForCase(caseId),
     listPatternsForCase(caseId),
-    getCaseNetworkSummary(caseId),
     getCaseWithCustomer(caseId),
   ]);
 
@@ -44,11 +41,6 @@ export default async function NetworkGraphPage({
   const correspondentLegs = await listCorrespondentLegsByIds(allCorrespondentTxnIds);
   const correspondentByTxnId = Object.fromEntries(correspondentLegs.map((l) => [l.correspondent_txn_id, l]));
 
-  const entityBreakdownByKey: Record<string, EntityScoreBreakdown> = {};
-  for (const eb of summary?.score_breakdown.entity_breakdowns ?? []) {
-    entityBreakdownByKey[eb.canonical_entity_id] = eb;
-  }
-
   return (
     <NetworkGraphView
       nodes={nodes}
@@ -57,7 +49,6 @@ export default async function NetworkGraphPage({
       detailsByNodeId={detailsByNodeId}
       transactionsById={transactionsById}
       correspondentByTxnId={correspondentByTxnId}
-      entityBreakdownByKey={entityBreakdownByKey}
       subjectCustomerType={caseWithCustomer?.customer.customer_type ?? "Corporate"}
       initialPatternId={pattern}
     />

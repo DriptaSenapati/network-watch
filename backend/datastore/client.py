@@ -10,7 +10,7 @@ any ordinary SQL browser.
 
 SQLite has no native array/object column type, so the handful of fields that are
 genuinely a list or a nested model (e.g. GraphNode.watchlist_flags,
-CaseNetworkSummary.score_breakdown) are stored as JSON text within their own single
+AIRecommendation.risky_entities) are stored as JSON text within their own single
 column — everything else (the large majority of fields across every collection) is a
 plain typed column (TEXT/INTEGER/REAL). Which fields need that treatment is derived
 from each model's type annotations automatically, not hardcoded per collection.

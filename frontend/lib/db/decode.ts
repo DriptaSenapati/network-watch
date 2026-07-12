@@ -41,7 +41,7 @@ const BOOLEAN_FIELDS = {
     "circular_flow_flag", "structuring_flag", "pass_through_flag",
     "mule_fan_in_flag", "cross_case_flag",
   ],
-  ai_recommendations: ["cites_score_breakdown"],
+  ai_recommendations: [],
   sar_filings: [],
   audit_trail: [],
 } as const;
@@ -64,8 +64,8 @@ const CONTAINER_FIELDS = {
   pattern_transaction_bridge: [],
   network_graph_nodes: ["watchlist_flags"],
   network_graph_edges: ["transaction_ids", "correspondent_txn_ids"],
-  case_network_summary: ["score_breakdown"],
-  ai_recommendations: [],
+  case_network_summary: [],
+  ai_recommendations: ["key_evidence", "risky_entities", "risky_edges", "overrides_triggered"],
   sar_filings: ["supporting_transaction_ids", "supporting_canonical_entity_ids"],
   audit_trail: ["input_state_keys", "output_state_keys", "details"],
 } as const;

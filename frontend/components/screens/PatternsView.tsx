@@ -22,6 +22,7 @@ export function PatternsView({
   nodeLabels: Record<string, string>;
 }) {
   const router = useRouter();
+  const aiDetectedCount = patterns.filter((p) => p.detected_by === "AI").length;
 
   return (
     <div style={{ padding: 28, display: "flex", flexDirection: "column", gap: 16, maxWidth: 900 }}>
@@ -30,6 +31,8 @@ export function PatternsView({
         {patterns.length === 0
           ? "No multi-transaction patterns identified in the review window."
           : `${patterns.length} multi-transaction pattern${patterns.length === 1 ? "" : "s"} identified across the review window.`}
+        {aiDetectedCount > 0 &&
+          ` (${aiDetectedCount} identified by the AI Risk Decision Engine, beyond the deterministic detectors.)`}
       </div>
       {patterns.map((p) => (
         <div key={p.pattern_id} style={{ display: "flex", flexDirection: "column", gap: 6 }}>
@@ -38,6 +41,7 @@ export function PatternsView({
             label={LABEL[p.pattern_type] ?? p.pattern_type}
             roles={p.participant_node_ids.map((id) => nodeLabels[id] ?? id)}
             confirmedByAlert={p.dra_corroborated}
+            detectedByAI={p.detected_by === "AI"}
             contribution={p.pattern_weight}
             onViewGraph={() => router.push(`/cases/${caseId}/network?pattern=${p.pattern_id}`)}
           />

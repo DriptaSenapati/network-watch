@@ -44,9 +44,16 @@ class Case(BaseModel):
     investigator_decision: Optional[str] = None
     case_disposition: Optional[str] = None
     sar_reference_number: Optional[str] = None
-    customer_lifetime_cases: int
-    customer_lifetime_sars: int
+    # Both genuinely absent/blank in the current seed data (customer_lifetime_cases
+    # has no column at all; customer_lifetime_sars is blank on every row) — relaxed
+    # to Optional rather than fabricating a value.
+    customer_lifetime_cases: Optional[int] = None
+    customer_lifetime_sars: Optional[int] = None
     previous_case_id: Optional[str] = None
+    # New column in the seed data; not wired into any linkage logic today —
+    # list_cases_for_customer() already finds all of a customer's other cases
+    # regardless of this flag. Captured for fidelity only.
+    prev_case_flag: Optional[bool] = None
     created_at: datetime
     last_updated_at: datetime
 

@@ -2,12 +2,15 @@
 
 AI-enabled counterparty network intelligence and recommendation engine for financial
 crime investigators. Given a transaction-monitoring case, the backend automatically
-consolidates raw counterparty mentions into canonical entities, builds a scored
-counterparty network graph, detects multi-transaction patterns (structuring, circular
-flow, pass-through layering), computes an explainable entity → network → composite
-risk score, and produces an AI-generated SAR / EDD / Dismiss recommendation with full
-score decomposition. A conversational copilot lets investigators query an already-
-processed case's network in natural language.
+consolidates raw counterparty mentions into canonical entities, builds a counterparty
+network graph (including prior-case and cross-case linkage), detects multi-transaction
+patterns (structuring, circular flow, pass-through layering), and assembles a
+structured case dossier — the full network topology, KYC/PEP/sanctions hits, transfer
+windows, and detected patterns. An LLM at temperature 0 (or a deterministic fallback
+engine when no API key is configured) reasons over that dossier to decide SAR / EDD /
+Dismiss, flags the specific risky entities/connections with a rationale, and loops
+that back onto the graph. A conversational copilot lets investigators query an
+already-processed case's network in natural language.
 
 See `CLAUDE.md` for the full architecture and data model.
 
@@ -17,8 +20,10 @@ See `CLAUDE.md` for the full architecture and data model.
 - No database service to install or connect to — the backend stores everything in a
   local SQLite file that it creates and seeds itself on first run. This matters when
   running inside a network that can't reach a hosted database.
-- An OpenAI API key (optional — the AI recommendation and copilot narratives fall
-  back to a deterministic template if unset, so the pipeline runs fully without one)
+- An OpenAI API key (optional — the AI risk decision falls back to a deterministic
+  formula-based engine, and the copilot to a raw-context response, if unset, so the
+  pipeline runs fully without one; set it to exercise the real temperature-0 LLM
+  decision)
 
 ## Setup
 
@@ -69,20 +74,24 @@ See `CLAUDE.md` for the full architecture and data model.
 Both options below auto-create and auto-seed `network_watch.db` on first use if it
 doesn't already exist (or exists but is empty) — there's nothing to provision first.
 
-The repo ships two seeded demo cases built to exercise opposite ends of the
-SAR/EDD/Dismiss range:
+The repo ships three seeded demo cases built to exercise distinct points on the
+SAR/EDD/Dismiss range — see CLAUDE.md's acceptance-criteria table for exactly what
+each demonstrates and what must never happen (the decision engine reasons, so the
+*exact* band on a marginal case can differ by one notch from run to run):
 
-| Case ID | Expected outcome |
+| Case ID | Demonstrates |
 |---|---|
-| `CASE-2026-00422` | **SAR** — hidden 3-leg circular flow (Meridian Impex → Crestline → Bluepeak → Meridian Impex) |
-| `CASE-2026-00440` | **Dismiss** — clean network, 240 routine transactions collapsed into one supernode |
+| `CASE-2026-00422` | Hidden 3-leg circular flow (Meridian Impex → Crestline → Bluepeak → Meridian Impex), revealed only via correspondent banking data |
+| `CASE-2026-00440` | Clean network, 240 routine transactions collapsed into one supernode, zero patterns |
+| `CASE-2026-00458` | Correspondent-revealed round-trip + a Direct-tier PEP payment + real network-level (cross-case) linkage to `CASE-2025-08812` — run that case first so its network is on disk |
 
 ### Option A — run a case directly in Python
 
 ```bash
 python -c "from backend.pipeline_graph.graph import run_pipeline; \
 result = run_pipeline('CASE-2026-00422'); \
-print(result['network_summary'].band, result['network_summary'].composite_score)"
+rec = result['recommendation']; \
+print(rec.decision, rec.confidence, rec.model_used)"
 ```
 
 ### Option B — run the API and call it over HTTP
@@ -98,7 +107,7 @@ Then, with the server up on `http://127.0.0.1:8000`:
 # Run the pipeline for a case
 curl -X POST http://127.0.0.1:8000/cases/CASE-2026-00422/run
 
-# Fetch the computed score breakdown
+# Fetch the network summary (structural facts — watchlist hits, pattern flags, tier/link counts)
 curl http://127.0.0.1:8000/cases/CASE-2026-00422/summary
 
 # Fetch the AI recommendation
@@ -120,10 +129,10 @@ is running.
 
 ```bash
 make test          # full test suite
-make calibrate      # the two seeded demo cases only — prints the live computed
-                     # score/band for each and asserts against the acceptance
-                     # criteria in CLAUDE.md (band + structural facts, never a
-                     # hardcoded score)
+make calibrate      # the three seeded demo cases only — prints the live decision
+                     # (and which engine produced it) for each and asserts against
+                     # the acceptance criteria in CLAUDE.md (decision + structural
+                     # facts, never a hardcoded score/confidence)
 ```
 
 Both run against the local SQLite datastore, auto-created and auto-seeded on first

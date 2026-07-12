@@ -19,6 +19,7 @@ export function PatternCard({
   label,
   roles = [],
   confirmedByAlert = false,
+  detectedByAI = false,
   contribution,
   onViewGraph,
 }: {
@@ -26,14 +27,15 @@ export function PatternCard({
   label: string;
   roles?: string[];
   confirmedByAlert?: boolean;
+  detectedByAI?: boolean;
   contribution: number;
   onViewGraph: () => void;
 }) {
   return (
     <div
       style={{
-        background: "var(--white)",
-        border: "1px solid var(--border-default)",
+        background: detectedByAI ? "var(--grey-50)" : "var(--white)",
+        border: detectedByAI ? "1px dashed var(--grey-400)" : "1px solid var(--border-default)",
         borderRadius: "var(--radius-lg)",
         padding: 16,
         display: "flex",
@@ -61,22 +63,40 @@ export function PatternCard({
           </span>
           <span style={{ fontSize: "var(--text-md)", fontWeight: 700, color: "var(--ink-black)" }}>{label}</span>
         </div>
-        {confirmedByAlert && (
-          <span
-            style={{
-              fontSize: "var(--text-2xs)",
-              fontWeight: 700,
-              textTransform: "uppercase",
-              padding: "3px 8px",
-              borderRadius: "var(--radius-pill)",
-              background: "var(--risk-dismiss-tint)",
-              color: "var(--risk-dismiss)",
-              border: "1px solid var(--risk-dismiss-border)",
-            }}
-          >
-            Confirmed by Alert
-          </span>
-        )}
+        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+          {detectedByAI && (
+            <span
+              title="Not caught by a deterministic detector — identified by the AI Risk Decision Engine reasoning over the case dossier."
+              style={{
+                fontSize: "var(--text-2xs)",
+                fontWeight: 700,
+                textTransform: "uppercase",
+                padding: "3px 8px",
+                borderRadius: "var(--radius-pill)",
+                background: "var(--ink-black)",
+                color: "var(--white)",
+              }}
+            >
+              ✦ AI-Detected
+            </span>
+          )}
+          {confirmedByAlert && (
+            <span
+              style={{
+                fontSize: "var(--text-2xs)",
+                fontWeight: 700,
+                textTransform: "uppercase",
+                padding: "3px 8px",
+                borderRadius: "var(--radius-pill)",
+                background: "var(--risk-dismiss-tint)",
+                color: "var(--risk-dismiss)",
+                border: "1px solid var(--risk-dismiss-border)",
+              }}
+            >
+              Confirmed by Alert
+            </span>
+          )}
+        </div>
       </div>
       <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
         {roles.map((r, i) => (
@@ -107,8 +127,14 @@ export function PatternCard({
         }}
       >
         <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
-          Structure score contribution:{" "}
-          <strong style={{ color: "var(--ink-black)", fontVariantNumeric: "tabular-nums" }}>+{Math.round(contribution)}</strong>
+          {detectedByAI ? (
+            "Identified by the AI Risk Decision Engine — not part of the structure score formula."
+          ) : (
+            <>
+              Structure score contribution:{" "}
+              <strong style={{ color: "var(--ink-black)", fontVariantNumeric: "tabular-nums" }}>+{Math.round(contribution)}</strong>
+            </>
+          )}
         </div>
         <button
           onClick={onViewGraph}

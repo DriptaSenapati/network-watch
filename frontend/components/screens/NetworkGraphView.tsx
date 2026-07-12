@@ -16,10 +16,9 @@ import type {
   TransactionRecord,
   CorrespondentTransactionRecord,
   PatternRecord,
-  EntityScoreBreakdown,
 } from "@/lib/db/types";
 import {
-  riskLevelForScore,
+  riskLevelForNode,
   RISK_LEVEL_TONE,
   buildNodeNarrative,
   buildEdgeNarrative,
@@ -81,6 +80,18 @@ const HEX = {
   edd: "#B8720A",
 } as const;
 
+// AI-flagged ring color, by llm_risk_level — a thin ring around the node's icon,
+// additive on top of pattern/watchlist icon coloring, never replacing it. Distinct
+// from PATTERN_COLOR and HEX.sanctions so the two signals (pattern membership vs.
+// the AI decision engine's own judgment) never visually collide.
+const LLM_RISK_RING_COLOR: Record<string, string> = {
+  High: "#7A2E90",
+  Medium: "#B8720A",
+  Low: "#5B8DBE",
+};
+
+const LEVEL_SIZE_BONUS: Record<RiskLevel, number> = { Critical: 30, High: 22, Medium: 10, Low: 0 };
+
 // Reserved exclusively for "this is the current selection" — ink-black appears
 // nowhere else in the entity-type, risk-level, or pattern-category palettes, so a
 // selected element never reads as just another color-coded state.
@@ -101,7 +112,6 @@ export function NetworkGraphView({
   detailsByNodeId,
   transactionsById,
   correspondentByTxnId,
-  entityBreakdownByKey,
   subjectCustomerType,
   initialPatternId,
 }: {
@@ -111,7 +121,6 @@ export function NetworkGraphView({
   detailsByNodeId: Record<string, NodeDetail>;
   transactionsById: Record<string, TransactionRecord>;
   correspondentByTxnId: Record<string, CorrespondentTransactionRecord>;
-  entityBreakdownByKey: Record<string, EntityScoreBreakdown>;
   /** The subject's own Customer.customer_type ("Individual"/"Corporate") — the
    * SUBJECT graph node carries no entity_type of its own (canonical_entity_id is
    * null for it), so the icon kind has to be resolved from the case's customer
@@ -153,20 +162,18 @@ export function NetworkGraphView({
   }, [patterns, nodes]);
 
   const nodeInfo = useMemo(() => {
-    const map = new Map<string, { score: number; level: RiskLevel; hardFlagged: boolean; narrative: string; breakdown?: EntityScoreBreakdown }>();
+    const map = new Map<string, { level: RiskLevel; hardFlagged: boolean; narrative: string }>();
     for (const n of nodes) {
-      const breakdown = entityBreakdownByKey[n.canonical_entity_id ?? n.node_id];
-      const score = breakdown?.entity_score ?? n.risk_score ?? 0;
-      const hardFlagged = !!breakdown?.sanctions_floor_applied || n.watchlist_flags.includes("SANCTIONS");
-      const level = riskLevelForScore(score, hardFlagged);
+      const hardFlagged = n.watchlist_flags.includes("SANCTIONS");
+      const level = riskLevelForNode(n);
       const patternLabels = Array.from(nodePatternIds.get(n.node_id) ?? [])
         .map((pid) => PATTERN_LABEL[patterns.find((p) => p.pattern_id === pid)?.pattern_type ?? ""])
         .filter((x): x is string => !!x);
-      const narrative = buildNodeNarrative(n, breakdown, patternLabels);
-      map.set(n.node_id, { score, level, hardFlagged, narrative, breakdown });
+      const narrative = buildNodeNarrative(n, patternLabels);
+      map.set(n.node_id, { level, hardFlagged, narrative });
     }
     return map;
-  }, [nodes, entityBreakdownByKey, nodePatternIds, patterns]);
+  }, [nodes, nodePatternIds, patterns]);
 
   const edgeInfo = useMemo(() => {
     const map = new Map<
@@ -202,14 +209,14 @@ export function NetworkGraphView({
       }
 
       if (e.edge_kind === "PRIOR_CASE_LINK") {
-        // Not backed by any transaction — its "value" is a recency-decayed
-        // contribution score (on the target PRIOR_CASE node's risk_score), never a
-        // txn count or a dollar amount. Showing 0/$0 here would misreport it.
+        // Not backed by any transaction — this is factual case-history context
+        // (which prior case, what disposition, how recent), never a txn count or a
+        // dollar amount. Showing 0/$0 here would misreport it.
         const priorCaseNode = nodeById.get(e.target_node_id);
         const risk = computeEdgeRisk(e, { txns: [], txnCount: 0, totalUsd: 0, debitCount: 0, debitUsd: 0, creditCount: 0, creditUsd: 0, dateRange: null, ownerLabel, counterpartyLabel }, patterns, (t) => PATTERN_COLOR[t] ?? HEX.sanctions);
         const narrative = priorCaseNode
-          ? `${priorCaseNode.label} contributes ${Math.round(priorCaseNode.risk_score ?? 0)} recency-weighted points to the subject's entity score — not a transaction flow.`
-          : "Prior-case linkage — contributes recency-weighted history, not a transaction flow.";
+          ? buildNodeNarrative(priorCaseNode, [])
+          : "Prior-case linkage — case history context, not a transaction flow.";
         map.set(e.edge_id, {
           stats: { txns: [], txnCount: 0, totalUsd: 0, debitCount: 0, debitUsd: 0, creditCount: 0, creditUsd: 0, dateRange: null, ownerLabel, counterpartyLabel },
           risk,
@@ -239,7 +246,7 @@ export function NetworkGraphView({
       const isSubject = n.entity_type === "SUBJECT";
       const isPriorCase = n.entity_type === "PRIOR_CASE";
       const isSupernode = n.is_supernode;
-      const size = isSupernode ? 64 : isSubject ? 76 : 34 + (info.score / 100) * 30;
+      const size = isSupernode ? 64 : isSubject ? 76 : 34 + LEVEL_SIZE_BONUS[info.level];
       const detail = detailsByNodeId[n.node_id];
       // The icon glyph itself carries entity-type identity now (person / building /
       // clipboard) — no separate shape or per-type color needed to tell them apart.
@@ -261,6 +268,14 @@ export function NetworkGraphView({
         ? HEX.edd
         : (patternColor ?? HEX.grey700);
 
+      // AI-flagged ring — a thin colored ring around the icon, additive on top of
+      // the icon's own color (pattern/watchlist/subject), never replacing it. This
+      // is the only place llm_risk_level shows up on a node visually; supernodes
+      // keep their own dashed box regardless (a collapsed group is never itself
+      // AI-flagged — the entities inside it were, by definition, not worth flagging
+      // individually, or they wouldn't have been collapsed).
+      const llmRingColor = !isSupernode && n.llm_risk_level ? LLM_RISK_RING_COLOR[n.llm_risk_level] : null;
+
       els.push({
         data: {
           id: n.node_id,
@@ -275,8 +290,8 @@ export function NetworkGraphView({
           size,
           fill: HEX.white,
           bgOpacity: isSupernode ? 1 : 0,
-          borderColor: HEX.grey400,
-          borderWidth: isSupernode ? 2 : 0,
+          borderColor: isSupernode ? HEX.grey400 : (llmRingColor ?? HEX.grey400),
+          borderWidth: isSupernode ? 2 : (llmRingColor ? 3 : 0),
           borderStyle: isSupernode ? "dashed" : "solid",
           patternIds: patternIdsForNode,
         },
@@ -394,7 +409,7 @@ export function NetworkGraphView({
       const n = evt.target;
       const info = nodeInfo.get(n.id());
       const rp = toRendered(cy, n.position());
-      setHoverTip({ x: rp.x, y: rp.y - n.data("size") / 2 - 10, text: `${n.data("label")} · Risk ${info ? Math.round(info.score) : "—"} (${info?.level ?? "—"})` });
+      setHoverTip({ x: rp.x, y: rp.y - n.data("size") / 2 - 10, text: `${n.data("label")} · ${info?.level ?? "—"} risk` });
     });
     cy.on("mouseout", "node", () => setHoverTip(null));
     cy.on("mouseover", "edge", (evt: EventObject) => {
@@ -402,7 +417,7 @@ export function NetworkGraphView({
       const info = edgeInfo.get(e.id());
       const rp = toRendered(cy, e.midpoint());
       const text = info?.priorCaseNode
-        ? `${info.risk.level} risk · prior case · ${Math.round(info.priorCaseNode.risk_score ?? 0)} pts`
+        ? `${info.risk.level} risk · prior case link`
         : info?.correspondentLeg
         ? `${info.risk.level} risk · correspondent leg · $${info.stats.totalUsd.toLocaleString()}`
         : info
@@ -520,6 +535,18 @@ export function NetworkGraphView({
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
             <span style={{ color: "var(--risk-sanctions)", fontSize: 14, width: 14, textAlign: "center" }}>◆</span>
             Watchlist / PEP / Sanctions (icon color)
+          </div>
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <span
+              style={{
+                width: 14,
+                height: 14,
+                borderRadius: "50%",
+                border: `3px solid ${LLM_RISK_RING_COLOR.High}`,
+                flexShrink: 0,
+              }}
+            />
+            Flagged by the AI decision engine (ring)
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
             <span
@@ -701,32 +728,21 @@ export function NetworkGraphView({
                     </Badge>
                   )}
                 </div>
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", marginBottom: selectedNodeInfo?.breakdown ? 8 : 0 }}>
-                  <span style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>Risk Score</span>
-                  <span style={{ fontSize: "var(--text-xl)", fontWeight: 700, fontVariantNumeric: "tabular-nums" }}>
-                    {selectedNodeInfo ? Math.round(selectedNodeInfo.score) : "—"}
-                  </span>
-                </div>
-                {selectedNodeInfo?.breakdown && (
-                  <>
-                    {selectedNodeInfo.breakdown.contribution !== selectedNodeInfo.breakdown.entity_score && (
-                      <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)", marginBottom: 8 }}>
-                        Network contribution: <strong>{Math.round(selectedNodeInfo.breakdown.contribution)}</strong>
-                        {selectedNodeInfo.breakdown.decay_exempt ? " (no hop decay — hard flag/pattern exempt)" : ` (hop ${selectedNodeInfo.breakdown.hop} decay ×${selectedNodeInfo.breakdown.decay_factor.toFixed(2)})`}
-                      </div>
-                    )}
-                    {selectedNodeInfo.breakdown.signals.length > 0 && (
-                      <div style={{ display: "flex", flexDirection: "column", gap: 4, marginBottom: 10 }}>
-                        <span style={{ fontSize: "var(--text-2xs)", fontWeight: 700, color: "var(--text-secondary)", textTransform: "uppercase", letterSpacing: "var(--tracking-wide)" }}>How this score was reached</span>
-                        {selectedNodeInfo.breakdown.signals.map((s, i) => (
-                          <div key={i} style={{ display: "flex", justifyContent: "space-between", fontSize: "var(--text-xs)", color: "var(--grey-700)" }}>
-                            <span>{s.signal.replace(/_/g, " ")}</span>
-                            <span style={{ fontWeight: 600, fontVariantNumeric: "tabular-nums" }}>+{Math.round(s.points)}</span>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                  </>
+                {selected.llm_risk_level && (
+                  <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 8 }}>
+                    <span
+                      style={{
+                        width: 10,
+                        height: 10,
+                        borderRadius: "50%",
+                        background: LLM_RISK_RING_COLOR[selected.llm_risk_level],
+                        flexShrink: 0,
+                      }}
+                    />
+                    <span style={{ fontSize: "var(--text-xs)", fontWeight: 700, color: "var(--text-secondary)" }}>
+                      Flagged by the AI decision engine
+                    </span>
+                  </div>
                 )}
                 {selectedNodeInfo && (
                   <div style={{ fontSize: "var(--text-xs)", color: "var(--grey-700)", lineHeight: "var(--leading-relaxed)", paddingTop: 8, borderTop: "1px solid var(--border-default)" }}>
@@ -805,11 +821,18 @@ export function NetworkGraphView({
                   <div style={{ fontSize: "var(--text-sm)", fontWeight: 700, marginBottom: 8 }}>Prior Case Link Details</div>
                   <div style={{ display: "flex", flexDirection: "column", gap: 6, marginBottom: 16 }}>
                     <Row label="Prior case" value={selectedEdgeInfo.priorCaseNode.label} />
-                    <Row label="Contribution points" value={String(Math.round(selectedEdgeInfo.priorCaseNode.risk_score ?? 0))} />
+                    <Row
+                      label="Linkage level"
+                      value={selectedEdgeInfo.priorCaseNode.linkage_level === "network" ? "Cross-case (shared entity)" : "Same customer"}
+                    />
+                    {selectedEdgeInfo.priorCaseNode.llm_risk_level && (
+                      <Row label="AI risk level" value={selectedEdgeInfo.priorCaseNode.llm_risk_level} />
+                    )}
                   </div>
                   <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)", marginBottom: 16 }}>
-                    Not a transaction — a recency-decayed score from the prior case&rsquo;s disposition, feeding directly into this entity&rsquo;s Level 1
-                    entity score. No transaction count or dollar amount applies here.
+                    Not a transaction — factual case-history context (disposition, recency, which entity the link is
+                    about) the AI Risk Decision Engine reasons over directly. No transaction count or dollar amount
+                    applies here.
                   </div>
                 </>
               ) : (

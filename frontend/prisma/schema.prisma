@@ -8,14 +8,22 @@ datasource db {
 }
 
 model ai_recommendations {
-  recommendation_id     String  @id
-  case_id               String?
-  decision              String?
-  confidence            Float?
-  narrative             String?
-  model_used            String?
-  cites_score_breakdown Int?
-  created_at            String?
+  recommendation_id   String  @id
+  case_id             String?
+  decision            String?
+  confidence          Float?
+  ai_risk_score       Int?
+  overall_risk_level  String?
+  executive_summary   String?
+  key_evidence        String?
+  narrative           String?
+  risky_entities      String?
+  risky_edges         String?
+  suggested_patterns  String?
+  model_used          String?
+  temperature         Float?
+  overrides_triggered String?
+  created_at          String?
 
   @@index([case_id], map: "idx_ai_recommendations_case_id")
 }
@@ -74,8 +82,6 @@ model canonical_entities {
 
 model case_network_summary {
   case_id               String  @id
-  composite_score       Float?
-  band                  String?
   watchlist_hit_count   Int?
   circular_flow_flag    Int?
   structuring_flag      Int?
@@ -85,7 +91,7 @@ model case_network_summary {
   tier1_node_count      Int?
   tier2_supernode_count Int?
   prior_case_link_count Int?
-  score_breakdown       String?
+  cross_case_link_count Int?
   computed_at           String?
 }
 
@@ -125,6 +131,7 @@ model cases {
   customer_lifetime_cases  Int?
   customer_lifetime_sars   Int?
   previous_case_id         String?
+  prev_case_flag           Int?
   created_at               String?
   last_updated_at          String?
 
@@ -262,16 +269,20 @@ model customers {
 }
 
 model network_graph_edges {
-  edge_id               String  @id
-  case_id               String?
-  source_node_id        String?
-  target_node_id        String?
-  edge_kind             String?
-  txn_count             Int?
-  total_amount_usd      Float?
-  transaction_ids       String?
-  correspondent_txn_ids String?
-  created_at            String?
+  edge_id                String  @id
+  case_id                String?
+  source_node_id         String?
+  target_node_id         String?
+  edge_kind              String?
+  txn_count              Int?
+  total_amount_usd       Float?
+  transaction_ids        String?
+  correspondent_txn_ids  String?
+  first_transaction_date String?
+  last_transaction_date  String?
+  llm_risk_level         String?
+  llm_rationale          String?
+  created_at             String?
 
   @@index([case_id], map: "idx_network_graph_edges_case_id")
 }
@@ -282,6 +293,8 @@ model network_graph_nodes {
   entity_type                    String?
   canonical_entity_id            String?
   prior_case_id                  String?
+  linkage_level                  String?
+  linked_entity_node_id          String?
   label                          String?
   hop                            Int?
   visibility_tier                Int?
@@ -291,6 +304,8 @@ model network_graph_nodes {
   risk_score                     Float?
   watchlist_flags                String?
   pattern_participant            Int?
+  llm_risk_level                 String?
+  llm_rationale                  String?
   created_at                     String?
 
   @@index([case_id], map: "idx_network_graph_nodes_case_id")
@@ -320,6 +335,7 @@ model patterns {
   dra_corroborated                 Int?
   dra_alert_ids                    String?
   dra_score                        Float?
+  detected_by                      String?
   detected_at                      String?
 
   @@index([case_id], map: "idx_patterns_case_id")

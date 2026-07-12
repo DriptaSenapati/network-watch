@@ -39,6 +39,7 @@ const WATCHLIST_FLAG_LABEL: Record<string, string> = {
 };
 
 const BAND_TONE: Record<string, "sar" | "edd" | "dismiss"> = { SAR: "sar", EDD: "edd", Dismiss: "dismiss" };
+const DECISION_ICON: Record<string, string> = { SAR: "▲", EDD: "●", Dismiss: "✓" };
 
 /**
  * Case landing page — one card per pipeline stage (Screening, Pattern Detection,
@@ -84,8 +85,8 @@ export function OverviewView({
         <ScreeningCard caseId={caseId} nodes={nodes} summary={summary} />
         <PatternDetectionCard caseId={caseId} patterns={patterns} />
         <NetworkConstructionCard caseId={caseId} summary={summary} nodes={nodes} />
-        <RiskScoringCard caseId={caseId} summary={summary} />
-        <AIInsightsCard caseId={caseId} recommendation={recommendation} sarFiling={sarFiling} />
+        <RiskScoringCard caseId={caseId} caseRecord={caseRecord} recommendation={recommendation} />
+        <AIInsightsCard caseId={caseId} caseRecord={caseRecord} recommendation={recommendation} sarFiling={sarFiling} />
       </Stagger>
 
       <Link
@@ -279,22 +280,40 @@ function NetworkConstructionCard({
 }
 
 // ---------------------------------------------------------------------------
-// Risk Scoring
+// AI Risk Assessment (the decision itself — LLM at temperature 0, or the
+// deterministic fallback engine)
 // ---------------------------------------------------------------------------
 
-function RiskScoringCard({ caseId, summary }: { caseId: string; summary: CaseNetworkSummaryRecord | null }) {
+function RiskScoringCard({
+  caseId,
+  caseRecord,
+  recommendation,
+}: {
+  caseId: string;
+  caseRecord: CaseRecord;
+  recommendation: AIRecommendationRecord | null;
+}) {
+  const isOpen = caseRecord.case_status === "Open";
+  const filedDecision = !isOpen ? caseRecord.investigator_decision : null;
   return (
     <Card>
-      <CardHeading icon="bar-chart-2" title="Risk Scoring" href={`/cases/${caseId}/score`} />
-      {!summary ? (
-        <EmptyState>Score not yet computed.</EmptyState>
-      ) : (
+      <CardHeading icon="bar-chart-2" title="AI Risk Assessment" href={`/cases/${caseId}/score`} />
+      {recommendation ? (
         <div style={{ display: "flex", gap: 16, alignItems: "center" }}>
-          <ScoreGauge score={summary.composite_score} band={summary.band} size={80} label="" />
+          <ScoreGauge score={recommendation.ai_risk_score} band={recommendation.decision} size={80} label="" />
           <div style={{ fontSize: "var(--text-sm)", color: "var(--grey-700)", lineHeight: "var(--leading-relaxed)" }}>
-            {buildCompositeNarrative(summary.score_breakdown)}
+            {buildCompositeNarrative(recommendation)}
           </div>
         </div>
+      ) : filedDecision ? (
+        <EmptyState>
+          Case closed — AI assessment skipped (non-mandatory for closed cases). Filed as{" "}
+          <strong>{filedDecision}</strong>.
+        </EmptyState>
+      ) : !isOpen ? (
+        <EmptyState>Case closed — AI assessment skipped, and no decision is on file.</EmptyState>
+      ) : (
+        <EmptyState>Decision not yet computed.</EmptyState>
       )}
     </Card>
   );
@@ -306,28 +325,48 @@ function RiskScoringCard({ caseId, summary }: { caseId: string; summary: CaseNet
 
 function AIInsightsCard({
   caseId,
+  caseRecord,
   recommendation,
   sarFiling,
 }: {
   caseId: string;
+  caseRecord: CaseRecord;
   recommendation: AIRecommendationRecord | null;
   sarFiling: SarFilingRecord | null;
 }) {
   if (!recommendation) {
+    const isOpen = caseRecord.case_status === "Open";
+    const filedDecision = !isOpen ? (caseRecord.investigator_decision as keyof typeof BAND_TONE | null) : null;
     return (
-      <Card>
+      <Card style={filedDecision ? { background: `var(--risk-${BAND_TONE[filedDecision] ?? "dismiss"}-tint)`, border: `1px solid var(--risk-${BAND_TONE[filedDecision] ?? "dismiss"}-border)` } : undefined}>
         <CardHeading icon="sparkles" title="AI Insights" href={`/cases/${caseId}/ai`} />
-        <EmptyState>Recommendation not yet generated.</EmptyState>
+        {filedDecision ? (
+          <>
+            <div style={{ display: "flex", alignItems: "center", gap: 12, marginBottom: 10 }}>
+              <Badge tone={BAND_TONE[filedDecision] ?? "dismiss"} icon={DECISION_ICON[filedDecision] ?? "•"}>
+                {filedDecision}
+              </Badge>
+              <span style={{ fontSize: "var(--text-2xs)", color: "var(--text-secondary)" }}>filed decision</span>
+            </div>
+            <div style={{ fontSize: "var(--text-sm)", color: "var(--grey-700)", lineHeight: "var(--leading-relaxed)" }}>
+              {caseRecord.case_disposition ?? "Case closed before AI assessment — this is the investigator's own decision on file, not an AI recommendation."}
+            </div>
+          </>
+        ) : !isOpen ? (
+          <EmptyState>Case closed — AI assessment skipped, and no decision is on file.</EmptyState>
+        ) : (
+          <EmptyState>Recommendation not yet generated.</EmptyState>
+        )}
       </Card>
     );
   }
 
-  const rationale = recommendation.narrative.split(/(?<=[.!?])\s/)[0];
+  const rationale = recommendation.executive_summary;
   const tone = BAND_TONE[recommendation.decision] ?? "dismiss";
 
   return (
     <Card style={{ background: `var(--risk-${tone}-tint)`, border: `1px solid var(--risk-${tone}-border)` }}>
-      <CardHeading icon="flag" title="AI Recommendation" href={`/cases/${caseId}/ai`} />
+      <CardHeading icon="sparkles" title="AI Insights" href={`/cases/${caseId}/ai`} />
       <div style={{ display: "flex", alignItems: "center", gap: 12, marginBottom: 10 }}>
         <RiskBadge decision={recommendation.decision} confidence={recommendation.confidence} />
         <span style={{ fontSize: "var(--text-2xs)", color: "var(--text-secondary)" }}>{recommendation.model_used}</span>

@@ -1,7 +1,26 @@
 """The LangGraph StateGraph that IS the case-processing pipeline:
 
 case_ingestion -> entity_consolidation -> counterparty_enrichment -> pattern_detection
--> network_construction -> risk_scoring -> ai_recommendation -> [conditional] sar_filing
+-> network_construction -> network_intelligence_assembly -> [conditional] ai_risk_assessment
+-> network_annotation -> [conditional] sar_filing
+
+Pattern detection and network construction stay deterministic data-gathering
+modules. network_intelligence_assembly bundles their output into one structured
+CaseDossier (no LLM, no scoring — every field is a fact already produced upstream)
+and persists the objective structural CaseNetworkSummary — this "registration"
+portion always runs, for every case regardless of status, because it's what makes a
+case discoverable by other cases' cross-case linkage.
+
+ai_risk_assessment is the actual SAR/EDD/Dismiss decision: an LLM at temperature 0
+given that dossier, or a deterministic fallback engine when no OPENAI_API_KEY is
+configured — but it only runs for Open cases. A Closed case already has a final
+investigator_decision on file; re-deciding it is neither meaningful nor worth the
+LLM call, so the conditional edge after network_intelligence_assembly routes
+straight to END for Closed cases, skipping ai_risk_assessment, network_annotation,
+and sar_filing entirely. network_annotation (when it does run) loops the decision
+back onto the persisted graph, flagging the specific entities/connections the
+engine judged risky — additive on top of (never replacing) the pattern-participant
+highlighting already on the graph.
 
 This is a deliberate architectural choice over a plain function chain: the
 conditional sar_filing edge (only fires when the recommendation is SAR) and uniform
@@ -21,6 +40,16 @@ from backend.pipeline_graph import nodes
 from backend.pipeline_graph.audit_hook import with_audit
 
 
+def _route_after_dossier_assembly(state: PipelineState) -> str:
+    # Closed cases already have a final investigator_decision on file — re-running
+    # the AI decision engine for one is neither meaningful nor worth the LLM call.
+    # Registration (everything up through network_intelligence_assembly) still runs
+    # so the case stays discoverable for other cases' cross-case linkage.
+    if state.get("case_status") == "Closed":
+        return END
+    return "ai_risk_assessment"
+
+
 def _route_after_recommendation(state: PipelineState) -> str:
     recommendation = state.get("recommendation")
     if recommendation is not None and recommendation.decision == "SAR":
@@ -36,8 +65,12 @@ def build_pipeline_graph():
     graph.add_node("counterparty_enrichment", with_audit("counterparty_enrichment", nodes.counterparty_enrichment_node))
     graph.add_node("pattern_detection", with_audit("pattern_detection", nodes.pattern_detection_node))
     graph.add_node("network_construction", with_audit("network_construction", nodes.network_construction_node))
-    graph.add_node("risk_scoring", with_audit("risk_scoring", nodes.risk_scoring_node))
-    graph.add_node("ai_recommendation", with_audit("ai_recommendation", nodes.ai_recommendation_node))
+    graph.add_node(
+        "network_intelligence_assembly",
+        with_audit("network_intelligence_assembly", nodes.network_intelligence_assembly_node),
+    )
+    graph.add_node("ai_risk_assessment", with_audit("ai_risk_assessment", nodes.ai_risk_assessment_node))
+    graph.add_node("network_annotation", with_audit("network_annotation", nodes.network_annotation_node))
     graph.add_node("sar_filing", with_audit("sar_filing", nodes.sar_filing_node))
 
     graph.set_entry_point("case_ingestion")
@@ -45,10 +78,13 @@ def build_pipeline_graph():
     graph.add_edge("entity_consolidation", "counterparty_enrichment")
     graph.add_edge("counterparty_enrichment", "pattern_detection")
     graph.add_edge("pattern_detection", "network_construction")
-    graph.add_edge("network_construction", "risk_scoring")
-    graph.add_edge("risk_scoring", "ai_recommendation")
+    graph.add_edge("network_construction", "network_intelligence_assembly")
     graph.add_conditional_edges(
-        "ai_recommendation", _route_after_recommendation, {"sar_filing": "sar_filing", END: END},
+        "network_intelligence_assembly", _route_after_dossier_assembly, {"ai_risk_assessment": "ai_risk_assessment", END: END},
+    )
+    graph.add_edge("ai_risk_assessment", "network_annotation")
+    graph.add_conditional_edges(
+        "network_annotation", _route_after_recommendation, {"sar_filing": "sar_filing", END: END},
     )
     graph.add_edge("sar_filing", END)
 
@@ -64,6 +100,7 @@ def run_pipeline(case_id: str) -> PipelineState:
     initial_state: PipelineState = {
         "case_id": case_id,
         "customer_id": "",
+        "case_status": "",
         "transactions": [],
         "correspondent_transactions": [],
         "canonical_entities": [],
@@ -72,7 +109,7 @@ def run_pipeline(case_id: str) -> PipelineState:
         "graph_nodes": [],
         "graph_edges": [],
         "network_summary": None,
-        "score_breakdown": None,
+        "case_dossier": None,
         "recommendation": None,
     }
     return compiled.invoke(initial_state)

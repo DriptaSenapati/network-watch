@@ -23,18 +23,30 @@ total_amount_usd, transaction_ids). Cycles are not deduped away — a traversal
 landing back on the subject keeps every edge; Pattern Detection already found the
 cycle itself.
 
-Prior-case linkage (12-month lookback, config-driven): subject-level uses real prior
-Case rows for this customer when they exist in `cases`. When none exist but the
-case's own denormalized `customer_lifetime_sars`/`previous_case_id` fields indicate
-real prior history this trimmed dataset doesn't carry as a full row, a neutral
-mid-window recency assumption is used (rather than discarding a deliberately-seeded
-signal, or guessing the most generous reading). Network-level linkage (shared
-canonical_entity_id in another case's already-built network) is supported but will
-be empty whenever no other case's graph references the same entity.
+Prior-case linkage (subject-level and network-level, per CLAUDE.md): subject-level
+uses real prior Case rows for this customer when they exist in `cases`. When none
+exist but the case's own denormalized `customer_lifetime_sars`/`previous_case_id`
+fields indicate real prior history this trimmed dataset doesn't carry as a full row,
+a placeholder link is still recorded (rather than discarding a deliberately-seeded
+signal) with recency left unknown. Network-level linkage — a different case's
+subject, linked only because their network shares a canonical_entity_id with this
+case's network — is resolved by the caller (see `repository.list_prior_network_links`)
+and passed in as `network_level_prior_links`; this module just needs the shared
+entity's canonical_entity_id to attribute the link to the right node in *this*
+case's own graph via `linked_entity_node_id`, fixing the earlier behavior where
+every prior-case link was folded onto the subject regardless of which entity it was
+actually about.
 
-Downstream impact: Risk Scoring reads graph_nodes/graph_edges for hop distance,
-tier, and watchlist flags, and reads each PRIOR_CASE node's precomputed
-`risk_score` (the contribution_points from the linkage formula) directly.
+PRIOR_CASE nodes carry factual metadata only (case reference, decision, linkage
+level, which entity the link is about) — no scoring/decay formula lives here
+anymore; that (and any prior-case contribution points) is the fallback engine's
+concern (`backend/modules/risk_scoring/score.py`), computed independently from
+these same facts when no LLM is available. The AI Risk Decision Engine's dossier
+assembly reads these nodes directly and lets the model judge materiality itself.
+
+Downstream impact: the AI Risk Decision Engine's dossier assembly
+(`backend/modules/network_intelligence/assemble.py`) reads graph_nodes/graph_edges
+for hop distance, tier, watchlist flags, and edge transfer windows directly.
 """
 from __future__ import annotations
 
@@ -48,12 +60,6 @@ from backend.models.canonical_entity import CanonicalEntity
 from backend.models.enrichment import CounterpartyEnrichment
 from backend.models.graph import GraphEdge, GraphNode
 from backend.models.pattern import PatternRecord
-
-_DECISION_TO_DISPOSITION = {
-    "SAR": "SAR_FILED",
-    "EDD": "ESCALATED",
-    "Dismiss": "DISMISSED",
-}
 
 
 def preliminary_entity_score(
@@ -104,6 +110,7 @@ def _aggregate_edge(
     edge_id: str, case_id: str, source_node_id: str, target_node_id: str,
     txns: list[Transaction], now: datetime,
 ) -> GraphEdge:
+    txn_dates = [t.transaction_date for t in txns]
     return GraphEdge(
         edge_id=edge_id,
         case_id=case_id,
@@ -113,21 +120,10 @@ def _aggregate_edge(
         txn_count=len(txns),
         total_amount_usd=sum(t.amount_usd for t in txns),
         transaction_ids=[t.transaction_id for t in txns],
+        first_transaction_date=min(txn_dates) if txn_dates else None,
+        last_transaction_date=max(txn_dates) if txn_dates else None,
         created_at=now,
     )
-
-
-def _disposition_weight(investigator_decision: Optional[str], config: ScoringConfig) -> float:
-    key = _DECISION_TO_DISPOSITION.get(investigator_decision or "", None)
-    if key is None:
-        return 0.0
-    return getattr(config.entity_signals.disposition_weights, key)
-
-
-def compute_prior_case_contribution(months_old: float, disposition_weight: float, config: ScoringConfig) -> float:
-    months_old = max(0.0, min(12.0, months_old))
-    decay = 1 - 0.75 * (months_old / 12.0)
-    return config.entity_signals.prior_case_base * disposition_weight * decay
 
 
 def _watchlist_flags_for(e_enrichment: Optional[CounterpartyEnrichment]) -> list[str]:
@@ -213,9 +209,20 @@ def add_correspondent_legs(
             edge_id=f"EDGE-{case_id}-{leg.correspondent_txn_id}",
             case_id=case_id, source_node_id=origin_node.node_id, target_node_id=benef_node.node_id,
             edge_kind="CORRESPONDENT_LEG", txn_count=0, total_amount_usd=leg.amount_usd,
-            correspondent_txn_ids=[leg.correspondent_txn_id], created_at=now,
+            correspondent_txn_ids=[leg.correspondent_txn_id],
+            first_transaction_date=leg.transaction_date, last_transaction_date=leg.transaction_date,
+            created_at=now,
         ))
     return edges
+
+
+def _prior_case_status_label(pc: Case) -> str:
+    """A still-open prior case has no final disposition — never render its
+    investigator_decision (even if the data happens to carry a stray value) as
+    though it were one; only a genuinely Closed case shows a decision."""
+    if pc.case_status == "Closed":
+        return pc.investigator_decision or "Closed, no decision on file"
+    return pc.case_status
 
 
 def build_prior_case_links(
@@ -223,53 +230,67 @@ def build_prior_case_links(
     subject_node_id: str,
     subject_prior_case_rows: list[Case],
     network_level_links: list[tuple[Case, str]],  # (prior_case, shared canonical_entity_id)
-    config: ScoringConfig,
+    nodes_by_entity_id: dict[str, GraphNode],
     now: datetime,
-) -> tuple[list[GraphNode], list[GraphEdge], dict[str, float]]:
-    """Returns (nodes, edges, contribution_by_target) where target is either the
-    subject_node_id (subject-level links) or a hop-1 entity's node_id (network-level)."""
+) -> tuple[list[GraphNode], list[GraphEdge]]:
+    """Purely factual — no scoring formula lives here. Each PRIOR_CASE node records
+    which of *this* case's own nodes the link is actually about
+    (`linked_entity_node_id`): the subject itself for subject-level links, or the
+    specific shared counterparty's node for network-level (cross-case) links —
+    falling back to the subject only if that counterparty didn't end up with its own
+    node (e.g. it was supernode-collapsed).
+
+    Directional by construction: a candidate can only be linked as a *prior* case
+    if it opened at or before this case (`case_open_date <= case.case_open_date`).
+    Cross-case discovery (`repository.list_prior_network_links`) is symmetric — it
+    just matches on shared canonical_entity_id in either direction — so without this
+    filter, an older case processed *after* a newer one that shares an entity would
+    incorrectly show the newer case as one of its own "prior" cases."""
     nodes: list[GraphNode] = []
     edges: list[GraphEdge] = []
-    contribution_by_target: dict[str, float] = {}
 
-    def _add(prior_case_id: str, label: str, points: float, target_node_id: str) -> None:
+    def _add(prior_case_id: str, label: str, linkage_level: str, target_node_id: str) -> None:
         node_id = f"NODE-{case.case_id}-PRIOR-{prior_case_id}"
         nodes.append(GraphNode(
             node_id=node_id, case_id=case.case_id, entity_type="PRIOR_CASE",
-            canonical_entity_id=None, prior_case_id=prior_case_id, label=label,
-            hop=1, visibility_tier=1, is_supernode=False, risk_score=points, created_at=now,
+            canonical_entity_id=None, prior_case_id=prior_case_id,
+            linkage_level=linkage_level, linked_entity_node_id=target_node_id,
+            label=label, hop=1, visibility_tier=1, is_supernode=False, created_at=now,
         ))
         edges.append(GraphEdge(
             edge_id=f"EDGE-{case.case_id}-{target_node_id}-{prior_case_id}",
             case_id=case.case_id, source_node_id=target_node_id, target_node_id=node_id,
             edge_kind="PRIOR_CASE_LINK", created_at=now,
         ))
-        contribution_by_target[target_node_id] = contribution_by_target.get(target_node_id, 0.0) + points
 
     if subject_prior_case_rows:
         for pc in subject_prior_case_rows:
-            reference_date = pc.case_close_date or pc.case_open_date
-            months_old = (case.dra_trigger_date - reference_date).days / 30.44
-            points = compute_prior_case_contribution(months_old, _disposition_weight(pc.investigator_decision, config), config)
-            _add(pc.case_id, f"{pc.case_reference} ({pc.investigator_decision})", points, subject_node_id)
+            if pc.case_open_date > case.case_open_date:
+                continue  # opened after this case — cannot be "prior" history for it
+            _add(pc.case_id, f"{pc.case_reference} ({_prior_case_status_label(pc)})", "subject", subject_node_id)
     elif case.customer_lifetime_sars and case.customer_lifetime_sars > 0 and case.previous_case_id:
         # Fallback: the case's own denormalized lifetime summary indicates real prior
         # history not present as a full row in this trimmed dataset. Exact recency is
-        # unknown, so a neutral mid-window estimate (6 of 12 months) is used.
-        points = compute_prior_case_contribution(6.0, config.entity_signals.disposition_weights.SAR_FILED, config)
+        # unknown and left for the decision engine to note as such.
         _add(
             case.previous_case_id,
             f"{case.previous_case_id} (prior SAR on file — exact recency not in seed data)",
-            points, subject_node_id,
+            "subject", subject_node_id,
         )
 
-    for prior_case, shared_entity_node_id in network_level_links:
-        reference_date = prior_case.case_close_date or prior_case.case_open_date
-        months_old = (case.dra_trigger_date - reference_date).days / 30.44
-        points = compute_prior_case_contribution(months_old, _disposition_weight(prior_case.investigator_decision, config), config)
-        _add(prior_case.case_id, f"{prior_case.case_reference} ({prior_case.investigator_decision})", points, shared_entity_node_id)
+    for prior_case, shared_entity_id in network_level_links:
+        if prior_case.case_open_date > case.case_open_date:
+            continue  # opened after this case — cannot be "prior" history for it
+        target_node = nodes_by_entity_id.get(shared_entity_id)
+        target_node_id = target_node.node_id if target_node else subject_node_id
+        entity_label = target_node.label if target_node else shared_entity_id
+        _add(
+            prior_case.case_id,
+            f"{prior_case.case_reference} ({_prior_case_status_label(prior_case)}) — shared entity: {entity_label}",
+            "network", target_node_id,
+        )
 
-    return nodes, edges, contribution_by_target
+    return nodes, edges
 
 
 def build_network(
@@ -414,8 +435,8 @@ def build_network(
         entities_by_id, enrichment, pattern_participant_ids, nodes, nodes_by_entity_id, now,
     ))
 
-    prior_nodes, prior_edges, _ = build_prior_case_links(
-        case, subject_node_id, subject_prior_case_rows, network_level_prior_links, config, now,
+    prior_nodes, prior_edges = build_prior_case_links(
+        case, subject_node_id, subject_prior_case_rows, network_level_prior_links, nodes_by_entity_id, now,
     )
     nodes.extend(prior_nodes)
     edges.extend(prior_edges)

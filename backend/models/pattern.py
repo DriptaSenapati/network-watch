@@ -11,7 +11,7 @@ pattern_transaction_bridge (models/enrichment.py) for per-transaction role detai
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Optional
+from typing import Literal, Optional
 
 from pydantic import BaseModel
 
@@ -31,4 +31,12 @@ class PatternRecord(BaseModel):
     dra_corroborated: bool = False
     dra_alert_ids: list[str] = []
     dra_score: Optional[float] = None  # 0-1, used in structure score's dra_score * 15 term
+    # "RULE" = one of the deterministic detectors in modules/pattern_detection/detect.py.
+    # "AI" = the AI Risk Decision Engine spotted a structural pattern narratively from
+    # the dossier's raw entity/edge detail that no rule-based detector caught (e.g. a
+    # UETR-chain mismatch that breaks the deterministic circular-flow matcher) —
+    # materialized into a real PatternRecord by
+    # ai_risk_assessment/assess.py::materialize_suggested_patterns so it still shows up
+    # on the Patterns tab, just visually distinguished from a rule-detected one.
+    detected_by: Literal["RULE", "AI"] = "RULE"
     detected_at: datetime

@@ -1,4 +1,4 @@
-.PHONY: seed calibrate test run
+.PHONY: seed calibrate test run dev
 
 seed:
 	python -m backend.seed
@@ -11,3 +11,7 @@ test:
 
 run:
 	uvicorn backend.main:app --reload
+
+# Runs backend (uvicorn --reload) and frontend (next dev) together.
+dev:
+	bash scripts/dev.sh

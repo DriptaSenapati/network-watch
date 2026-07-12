@@ -1,14 +1,19 @@
-"""Risk Scoring — three-level scoring: entity -> network -> composite case score,
-fully explainable via a ScoreBreakdown. Every number here traces back to
-scoring_config.yaml; nothing is hardcoded.
+"""Risk Scoring — the deterministic FALLBACK engine, used by
+`ai_risk_assessment.run_fallback_assessment` only when no LLM (OPENAI_API_KEY) is
+available. The primary decision path is the AI Risk Decision Engine
+(`backend/modules/ai_risk_assessment/assess.py`), which sends the same CaseDossier
+this module would otherwise score to an LLM at temperature 0 instead. This module
+exists so offline dev and CI stay fully deterministic and reproducible — every
+number here still traces back to scoring_config.yaml.
 
 Level 1 (entity_score): additive sum of enrichment signals (sanctions/PEP/adverse
 media/internal watchlist/FATF/KYC gap), pattern_participant (from Pattern Detection),
-prior-case linkage points (from Network Construction's PRIOR_CASE nodes), and two
-transaction-derived signals computed here — unexplained_volume (a high-value
-transaction touching the entity with a generic, non-descriptive narrative) and
-cash_intensity_anomaly (repeated cash transactions). Sanctions sets a floor of 90
-rather than adding.
+prior-case linkage points (computed here from each PRIOR_CASE graph node's factual
+metadata, attributed to whichever entity node it's actually linked to via
+`linked_entity_node_id` — not always the subject), and two transaction-derived
+signals computed here — unexplained_volume (a high-value transaction touching the
+entity with a generic, non-descriptive narrative) and cash_intensity_anomaly
+(repeated cash transactions). Sanctions sets a floor of 90 rather than adding.
 
 Level 2 (contribution): hop-decayed, except sanctions-at-hop<=1 and pattern
 participants, which take the full entity_score with no decay — without that
@@ -20,9 +25,10 @@ w4*structure_score + case_bonuses, clamped to 100. Max + mean-of-top-3 (not a pl
 average) is deliberate: one sanctioned counterparty among many clean ones must
 dominate the score, but breadth of risk should still register.
 
-Downstream impact: AI Recommendation Engine reads CaseNetworkSummary.band directly
-for its SAR/EDD/Dismiss decision and must cite the ScoreBreakdown's per-signal
-contributions in its narrative, not paraphrase around it.
+Downstream impact: `ai_risk_assessment.run_fallback_assessment` translates this
+module's ScoreBreakdown into the exact same AIRecommendation shape the LLM would
+produce (decision, risky_entities, risky_edges, key_evidence) — nothing outside
+this module and that translation step ever sees a ScoreBreakdown directly.
 """
 from __future__ import annotations
 
@@ -35,7 +41,7 @@ from backend.models.enrichment import CounterpartyEnrichment
 from backend.models.graph import GraphNode
 from backend.models.pattern import PatternRecord
 from backend.models.scoring import (
-    CaseNetworkSummary,
+    Decision,
     EntityScoreBreakdown,
     EntitySignalContribution,
     ScoreBreakdown,
@@ -47,6 +53,49 @@ _GENERIC_NARRATIVE_TERMS = {
     "miscellaneous", "general payment", "services rendered", "misc fee",
 }
 _MIN_CASH_TXNS_FOR_ANOMALY = 3
+_DECISION_TO_DISPOSITION = {
+    "SAR": "SAR_FILED",
+    "EDD": "ESCALATED",
+    "Dismiss": "DISMISSED",
+}
+
+
+def _disposition_weight(investigator_decision: Optional[str], config: ScoringConfig) -> float:
+    key = _DECISION_TO_DISPOSITION.get(investigator_decision or "", None)
+    if key is None:
+        return 0.0
+    return getattr(config.entity_signals.disposition_weights, key)
+
+
+def compute_prior_case_contribution(months_old: float, disposition_weight: float, config: ScoringConfig) -> float:
+    months_old = max(0.0, min(12.0, months_old))
+    decay = 1 - 0.75 * (months_old / 12.0)
+    return config.entity_signals.prior_case_base * disposition_weight * decay
+
+
+def compute_prior_case_points_by_node_id(
+    case: Case, graph_nodes: list[GraphNode], prior_cases_by_id: dict[str, Case], config: ScoringConfig,
+) -> dict[str, float]:
+    """Folds each PRIOR_CASE node's contribution onto the specific entity node it's
+    actually linked to (`linked_entity_node_id`) — subject-level links resolve to
+    the subject, network-level (cross-case) links resolve to the specific shared
+    counterparty, never blindly onto the subject regardless of which entity the
+    link is about. A still-open prior case has no final disposition to weight by,
+    so it contributes nothing here — only a Closed prior case's investigator_decision
+    is a real, final signal (see DossierPriorCaseLink for the same rule on the LLM
+    path)."""
+    points_by_node_id: dict[str, float] = {}
+    for n in graph_nodes:
+        if n.entity_type != "PRIOR_CASE" or not n.linked_entity_node_id:
+            continue
+        prior = prior_cases_by_id.get(n.prior_case_id or "")
+        if prior is None or prior.case_status != "Closed":
+            continue
+        reference_date = prior.case_close_date or prior.case_open_date
+        months_old = (case.dra_trigger_date - reference_date).days / 30.44
+        points = compute_prior_case_contribution(months_old, _disposition_weight(prior.investigator_decision, config), config)
+        points_by_node_id[n.linked_entity_node_id] = points_by_node_id.get(n.linked_entity_node_id, 0.0) + points
+    return points_by_node_id
 
 
 def _has_unexplained_volume(entity_transactions: list[Transaction]) -> bool:
@@ -195,9 +244,10 @@ def compute_case_score(
     patterns: list[PatternRecord],
     transactions: list[Transaction],
     txn_to_entity: dict[str, str],
+    prior_cases_by_id: dict[str, Case],
     config: ScoringConfig,
     now: Optional[datetime] = None,
-) -> tuple[ScoreBreakdown, CaseNetworkSummary]:
+) -> ScoreBreakdown:
     now = now or datetime.now(timezone.utc)
     pattern_participant_ids = {eid for p in patterns for eid in p.participant_canonical_entity_ids}
 
@@ -207,19 +257,7 @@ def compute_case_score(
         if eid:
             txns_by_entity.setdefault(eid, []).append(t)
 
-    prior_case_points_by_node_id: dict[str, float] = {}
-    subject_node = next((n for n in graph_nodes if n.entity_type == "SUBJECT"), None)
-    for n in graph_nodes:
-        if n.entity_type == "PRIOR_CASE" and n.risk_score:
-            # find which node this prior-case node is linked from is not directly on
-            # the node itself; Network Construction attributes it via the edge, so we
-            # fold every prior-case node's points into the subject by default here
-            # (network-level attribution to a specific counterparty entity is rare in
-            # this dataset and handled the same way — the edge's source_node_id would
-            # need to be threaded through if that path is exercised).
-            prior_case_points_by_node_id[subject_node.node_id if subject_node else ""] = (
-                prior_case_points_by_node_id.get(subject_node.node_id if subject_node else "", 0.0) + n.risk_score
-            )
+    prior_case_points_by_node_id = compute_prior_case_points_by_node_id(case, graph_nodes, prior_cases_by_id, config)
 
     entity_breakdowns: list[EntityScoreBreakdown] = []
     contributions_by_entity: dict[str, float] = {}
@@ -297,19 +335,14 @@ def compute_case_score(
     composite_score = min(100.0, raw_composite)
 
     if composite_score >= config.bands.sar_min:
-        band = "SAR"
+        band: Decision = "SAR"
     elif composite_score >= config.bands.edd_min:
         band = "EDD"
     else:
         band = "Dismiss"
-
-    overrides_triggered: list[str] = []
-    if band == "Dismiss" and hard_flagged_hop_le_1_sanctions:
-        band = "EDD"
-        overrides_triggered.append("MIN_EDD_SANCTIONS_HOP1")
-    if band == "Dismiss" and hard_flagged_hop_le_1_pep_tier1:
-        band = "EDD"
-        overrides_triggered.append("MIN_EDD_PEP_TIER1_HOP1")
+    # Note: the compliance guardrail (sanctions/PEP-tier1 hop<=1 forces at least EDD)
+    # is intentionally NOT applied here — it's applied once, uniformly across both
+    # the LLM and fallback paths, by ai_risk_assessment.apply_compliance_guardrail.
 
     breakdown = ScoreBreakdown(
         case_id=case.case_id,
@@ -324,28 +357,6 @@ def compute_case_score(
         case_bonuses_applied=case_bonuses_applied,
         composite_score=composite_score,
         band=band,
-        overrides_triggered=overrides_triggered,
         computed_at=now,
     )
-
-    watchlist_hit_count = sum(
-        1 for e in enrichment.values() if e.sanctions_flag or e.pep_flag or e.internal_watchlist_flag
-    )
-    pattern_types = {p.pattern_type for p in patterns}
-    summary = CaseNetworkSummary(
-        case_id=case.case_id,
-        composite_score=composite_score,
-        band=band,
-        watchlist_hit_count=watchlist_hit_count,
-        circular_flow_flag="CIRCULAR_FLOW" in pattern_types,
-        structuring_flag="STRUCTURING" in pattern_types,
-        pass_through_flag="PASS_THROUGH" in pattern_types,
-        mule_fan_in_flag="MULE_FAN_IN" in pattern_types,
-        cross_case_flag="CROSS_CASE" in pattern_types,
-        tier1_node_count=sum(1 for n in graph_nodes if n.visibility_tier == 1),
-        tier2_supernode_count=sum(1 for n in graph_nodes if n.is_supernode),
-        prior_case_link_count=sum(1 for n in graph_nodes if n.entity_type == "PRIOR_CASE"),
-        score_breakdown=breakdown,
-        computed_at=now,
-    )
-    return breakdown, summary
+    return breakdown

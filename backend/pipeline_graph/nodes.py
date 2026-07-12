@@ -8,8 +8,9 @@ from __future__ import annotations
 
 from backend.config import load_scoring_config
 from backend.datastore import repository
+from backend.models.base import Case, Customer
 from backend.models.pipeline_state import PipelineState
-from backend.modules.ai_recommendation.recommend import build_sar_filing, make_recommendation
+from backend.modules.ai_risk_assessment.assess import build_sar_filing, make_assessment, materialize_suggested_patterns
 from backend.modules.case_ingestion.ingest import compute_lookback_window, ingest_case
 from backend.modules.counterparty_enrichment.screen import screen_entities
 from backend.modules.entity_consolidation.consolidate import (
@@ -18,8 +19,8 @@ from backend.modules.entity_consolidation.consolidate import (
     resolve_mentions,
 )
 from backend.modules.network_construction.build import build_network
+from backend.modules.network_intelligence.assemble import assemble_dossier, build_network_summary
 from backend.modules.pattern_detection.detect import detect_patterns
-from backend.modules.risk_scoring.score import compute_case_score
 
 
 def case_ingestion_node(state: PipelineState) -> dict:
@@ -63,15 +64,7 @@ def counterparty_enrichment_node(state: PipelineState) -> dict:
         if eid:
             txns_by_entity.setdefault(eid, []).append(txn)
 
-    internal_customer_ids = {
-        e.hsbc_customer_id for e in state["canonical_entities"]
-        if e.is_hsbc_customer and e.hsbc_customer_id
-    }
-    internal_customers = {}
-    for cid in internal_customer_ids:
-        customer = repository.get_customer(cid)
-        if customer is not None:
-            internal_customers[cid] = customer
+    internal_customers = _internal_customers(state["canonical_entities"])
 
     enrichment = screen_entities(
         state["canonical_entities"], txns_by_entity, internal_customers, as_of=case.dra_trigger_date,
@@ -133,6 +126,9 @@ def network_construction_node(state: PipelineState) -> dict:
                         hop2_other_customers[txn.customer_id] = other
 
     prior_case_rows = repository.list_cases_for_customer(state["customer_id"], exclude_case_id=state["case_id"])
+    network_level_links = repository.list_prior_network_links(
+        list(set(txn_to_entity.values())), exclude_case_id=state["case_id"],
+    )
     correspondent_party_to_entity = build_correspondent_party_entity_map(
         state["correspondent_transactions"], state["canonical_entities"]
     )
@@ -143,6 +139,7 @@ def network_construction_node(state: PipelineState) -> dict:
         hop2_transactions_by_entity=hop2_txns_by_entity,
         hop2_other_customers=hop2_other_customers,
         subject_prior_case_rows=prior_case_rows,
+        network_level_prior_links=network_level_links,
         correspondent_legs=state["correspondent_transactions"],
         correspondent_party_to_entity=correspondent_party_to_entity,
     )
@@ -155,26 +152,70 @@ def network_construction_node(state: PipelineState) -> dict:
     return {"graph_nodes": nodes, "graph_edges": edges}
 
 
-def risk_scoring_node(state: PipelineState) -> dict:
-    config = load_scoring_config()
+def _internal_customers(entities) -> dict[str, Customer]:
+    ids = {e.hsbc_customer_id for e in entities if e.is_hsbc_customer and e.hsbc_customer_id}
+    customers: dict[str, Customer] = {}
+    for cid in ids:
+        c = repository.get_customer(cid)
+        if c is not None:
+            customers[cid] = c
+    return customers
+
+
+def _prior_cases_by_id(graph_nodes) -> dict[str, Case]:
+    ids = {n.prior_case_id for n in graph_nodes if n.entity_type == "PRIOR_CASE" and n.prior_case_id}
+    cases = {}
+    for pcid in ids:
+        pc = repository.get_case(pcid)
+        if pc is not None:
+            cases[pcid] = pc
+    return cases
+
+
+def network_intelligence_assembly_node(state: PipelineState) -> dict:
+    """Deterministic, no LLM: bundles graph topology, enrichment, patterns (with
+    full participant/transaction detail), and prior/cross-case links into one
+    structured CaseDossier — the sole input the AI Risk Decision Engine reasons
+    over. Also computes the objective structural CaseNetworkSummary facts."""
     case = repository.get_case(state["case_id"])
-    txn_to_entity = build_txn_to_entity_map(state["transactions"], state["canonical_entities"])
+    customer = repository.get_customer(state["customer_id"])
+    alerts = repository.list_alerts_for_case(state["case_id"])
+    internal_customers = _internal_customers(state["canonical_entities"])
+    prior_cases_by_id = _prior_cases_by_id(state["graph_nodes"])
 
-    breakdown, summary = compute_case_score(
-        case, state["graph_nodes"], state["enrichment"], state["patterns"],
-        state["transactions"], txn_to_entity, config,
+    dossier = assemble_dossier(
+        case, customer, state["graph_nodes"], state["graph_edges"], state["enrichment"],
+        state["canonical_entities"], internal_customers, state["patterns"], prior_cases_by_id,
+        alerts, state["transactions"], state["correspondent_transactions"],
     )
+    summary = build_network_summary(case, state["graph_nodes"], state["patterns"])
     repository.upsert_case_network_summary(summary)
-    return {"score_breakdown": breakdown, "network_summary": summary}
+
+    if case.case_status == "Closed":
+        # ai_risk_assessment_node (which normally owns this cleanup) is skipped
+        # entirely for closed cases via the conditional edge after this node — so
+        # any stale recommendation/filing that predates that rule, or predates this
+        # case's status changing from Open to Closed, must be purged here instead.
+        # A closed case's real decision lives on Case.investigator_decision; the UI
+        # must never show a leftover AI recommendation in its place.
+        repository.delete_ai_recommendation_for_case(state["case_id"])
+        repository.delete_sar_filing_for_case(state["case_id"])
+
+    return {"case_dossier": dossier, "network_summary": summary}
 
 
-def ai_recommendation_node(state: PipelineState) -> dict:
+def ai_risk_assessment_node(state: PipelineState) -> dict:
+    """The decision itself: an LLM at temperature 0 given the CaseDossier, or the
+    deterministic fallback engine when no OPENAI_API_KEY is configured."""
     config = load_scoring_config()
     case = repository.get_case(state["case_id"])
     customer = repository.get_customer(state["customer_id"])
+    txn_to_entity = build_txn_to_entity_map(state["transactions"], state["canonical_entities"])
+    prior_cases_by_id = _prior_cases_by_id(state["graph_nodes"])
 
-    recommendation = make_recommendation(
-        case, customer, state["network_summary"], state["score_breakdown"], state["patterns"], config,
+    recommendation = make_assessment(
+        case, customer, state["case_dossier"], state["graph_nodes"], state["enrichment"],
+        state["patterns"], state["transactions"], txn_to_entity, prior_cases_by_id, config,
     )
     repository.delete_ai_recommendation_for_case(state["case_id"])
     repository.upsert_ai_recommendation(recommendation)
@@ -184,8 +225,60 @@ def ai_recommendation_node(state: PipelineState) -> dict:
     return {"recommendation": recommendation}
 
 
+def network_annotation_node(state: PipelineState) -> dict:
+    """Loops the decision back onto the persisted graph: writes llm_risk_level/
+    llm_rationale onto exactly the nodes/edges the engine flagged. Additive only —
+    never touches pattern_participant or any other existing flag, so the baseline
+    "pre-highlight detected patterns" behavior is preserved underneath this layer."""
+    recommendation = state["recommendation"]
+    nodes_by_id = {n.node_id: n for n in state["graph_nodes"]}
+    edges_by_id = {e.edge_id: e for e in state["graph_edges"]}
+
+    for risky_entity in recommendation.risky_entities:
+        node = nodes_by_id.get(risky_entity.node_id)
+        if node is None:
+            continue
+        updated = node.model_copy(update={
+            "llm_risk_level": risky_entity.risk_level, "llm_rationale": risky_entity.rationale,
+        })
+        repository.upsert_graph_node(updated)
+        nodes_by_id[node.node_id] = updated
+
+    for risky_edge in recommendation.risky_edges:
+        edge = edges_by_id.get(risky_edge.edge_id)
+        if edge is None:
+            continue
+        updated = edge.model_copy(update={
+            "llm_risk_level": risky_edge.risk_level, "llm_rationale": risky_edge.rationale,
+        })
+        repository.upsert_graph_edge(updated)
+        edges_by_id[edge.edge_id] = updated
+
+    # Structural patterns the engine spotted narratively (from the dossier's raw
+    # entity/edge detail) that no deterministic detector in modules/pattern_detection
+    # caught — materialize them as real, detected_by="AI" PatternRecord rows so they
+    # show up on the Patterns tab too, additive alongside the rule-detected ones.
+    ai_patterns = materialize_suggested_patterns(recommendation, list(nodes_by_id.values()), state["patterns"])
+    for pattern in ai_patterns:
+        repository.upsert_pattern(pattern)
+    all_patterns = state["patterns"] + ai_patterns
+
+    network_summary = state["network_summary"]
+    if ai_patterns:
+        case = repository.get_case(state["case_id"])
+        network_summary = build_network_summary(case, list(nodes_by_id.values()), all_patterns)
+        repository.upsert_case_network_summary(network_summary)
+
+    return {
+        "graph_nodes": list(nodes_by_id.values()),
+        "graph_edges": list(edges_by_id.values()),
+        "patterns": all_patterns,
+        "network_summary": network_summary,
+    }
+
+
 def sar_filing_node(state: PipelineState) -> dict:
     case = repository.get_case(state["case_id"])
-    filing = build_sar_filing(case, state["score_breakdown"], state["patterns"])
+    filing = build_sar_filing(case, state["case_dossier"], state["patterns"], state["recommendation"])
     repository.upsert_sar_filing(filing)
     return {}
