@@ -28,12 +28,16 @@ audit-trail observability (wired once here via audit_hook.with_audit, rather tha
 each module remembering to call it) are both native to LangGraph's execution model.
 
 This graph is entirely separate from copilot/graph.py, which reads already-persisted
-results and never re-enters this pipeline.
+results and never re-enters this pipeline. run_pipeline() does, as its very last
+step, call copilot/indexing.py::index_case() to build the copilot's vector index for
+this case — a one-way write into the copilot's own store, not a re-entry into the
+copilot's own graph.
 """
 from __future__ import annotations
 
 from langgraph.graph import END, StateGraph
 
+from backend.copilot.indexing import index_case
 from backend.datastore.client import ensure_database_ready
 from backend.models.pipeline_state import PipelineState
 from backend.pipeline_graph import nodes
@@ -112,4 +116,10 @@ def run_pipeline(case_id: str) -> PipelineState:
         "case_dossier": None,
         "recommendation": None,
     }
-    return compiled.invoke(initial_state)
+    result = compiled.invoke(initial_state)
+    # Builds the copilot's vector index for this case now, once, so answering an
+    # investigator's question later never has to embed the whole case again — see
+    # copilot/indexing.py. A no-op when no LLM is configured (TF-IDF fallback
+    # retrieval needs nothing precomputed).
+    index_case(case_id)
+    return result

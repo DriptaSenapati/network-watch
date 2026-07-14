@@ -10,7 +10,9 @@ export interface CaseRecord {
   customer_id: string;
   case_reference: string;
   case_type: string;
-  case_subtype: string;
+  // The source sheet leaves this blank on at least one real case row — nullable
+  // to match, not fabricated (see backend/models/base.py::Case.case_subtype).
+  case_subtype: string | null;
   case_priority: string;
   case_jurisdiction: string;
   case_open_date: string;
@@ -82,7 +84,7 @@ export interface AIRecommendationRecord {
   risky_entities: LLMRiskyEntity[];
   risky_edges: LLMRiskyEdge[];
   model_used: string;
-  temperature: number; // 0.0 for the LLM path; -1.0 sentinel for the fallback engine
+  temperature: number; // LLM path's effective temperature (0.0, or 1.0 for GPT-5-family models); -1.0 sentinel for the fallback engine
   overrides_triggered: string[];
   created_at: string;
 }
@@ -96,6 +98,9 @@ export interface GraphNodeRecord {
   linkage_level: "subject" | "network" | null; // PRIOR_CASE only
   linked_entity_node_id: string | null; // PRIOR_CASE only
   label: string;
+  // 0 = subject, 1 = hop-1, 2 = hop-2, 3+ = deep expansion (only present when a
+  // hop-2+ node was itself risky, or explicitly expanded, and the trail was chased
+  // further — see backend/modules/network_construction/build.py::_expand_deep_network).
   hop: number;
   visibility_tier: number;
   is_supernode: boolean;
@@ -104,6 +109,14 @@ export interface GraphNodeRecord {
   risk_score: number | null;
   watchlist_flags: string[];
   pattern_participant: boolean;
+  // This node's own compliance hit (sanctions/PEP/internal-watchlist). Gates
+  // whether the backend kept expanding past this node into deeper hops.
+  is_risky: boolean;
+  // True if a risky node sits anywhere further out along this node's own outward
+  // edges, at any depth — not just its immediate children. The frontend's default
+  // render frontier stops at hop 2; a hop<=2 node with has_deeper_risk=true has an
+  // unexplored risky trail beyond it and should blink amber until expanded.
+  has_deeper_risk: boolean;
   llm_risk_level: RiskLevel | null;
   llm_rationale: string | null;
 }

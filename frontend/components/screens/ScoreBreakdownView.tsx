@@ -10,6 +10,7 @@ import { Icon } from "@/components/core/Icon";
 import { ScoreGauge } from "@/components/domain-scoring/ScoreGauge";
 import { RiskBadge } from "@/components/domain-scoring/RiskBadge";
 import { humanize, buildCompositeNarrative } from "@/lib/scoreNarrative";
+import { HighlightedNarrative } from "@/lib/highlightNarrative";
 import { formatDateTime } from "@/lib/date";
 import type {
   AIRecommendationRecord,
@@ -48,6 +49,14 @@ export function ScoreBreakdownView({
 }) {
   const riskyEntityByNodeId = new Map(recommendation.risky_entities.map((re) => [re.node_id, re]));
   const nodeLabelById = new Map(dossier.entities.map((e) => [e.node_id, e.label]));
+  // For HighlightedNarrative — resolves a raw NODE-.../CE-... id embedded in
+  // AI-generated prose to the entity's real name, keyed both ways since the LLM
+  // may reference either form.
+  const labelById: Record<string, string> = {};
+  for (const e of dossier.entities) {
+    if (e.canonical_entity_id) labelById[e.canonical_entity_id] = e.label;
+    labelById[e.node_id] = e.label;
+  }
 
   return (
     <div style={{ padding: 28, display: "flex", flexDirection: "column", gap: 24, maxWidth: 1040 }}>
@@ -60,8 +69,8 @@ export function ScoreBreakdownView({
         </div>
       </div>
 
-      <HeadlineCard recommendation={recommendation} dossier={dossier} />
-      <KeyEvidenceCard recommendation={recommendation} />
+      <HeadlineCard recommendation={recommendation} dossier={dossier} labelById={labelById} />
+      <KeyEvidenceCard recommendation={recommendation} labelById={labelById} />
       <EntitiesCard dossier={dossier} riskyEntityByNodeId={riskyEntityByNodeId} />
       <PatternsCard dossier={dossier} caseId={caseId} />
       {dossier.prior_case_links.length > 0 && <PriorCaseLinksCard dossier={dossier} />}
@@ -76,7 +85,15 @@ export function ScoreBreakdownView({
 // Headline — decision, confidence, AI risk score, narrative
 // ---------------------------------------------------------------------------
 
-function HeadlineCard({ recommendation, dossier }: { recommendation: AIRecommendationRecord; dossier: CaseDossier }) {
+function HeadlineCard({
+  recommendation,
+  dossier,
+  labelById,
+}: {
+  recommendation: AIRecommendationRecord;
+  dossier: CaseDossier;
+  labelById: Record<string, string>;
+}) {
   return (
     <Card>
       <div style={{ display: "flex", gap: 28, alignItems: "center", flexWrap: "wrap" }}>
@@ -92,7 +109,7 @@ function HeadlineCard({ recommendation, dossier }: { recommendation: AIRecommend
             </span>
           </div>
           <div style={{ fontSize: "var(--text-base)", lineHeight: "var(--leading-relaxed)", color: "var(--ink-black)" }}>
-            {buildCompositeNarrative(recommendation)}
+            <HighlightedNarrative text={buildCompositeNarrative(recommendation)} labelById={labelById} />
           </div>
         </div>
       </div>
@@ -128,7 +145,13 @@ function MiniStat({ label, value }: { label: string; value: number }) {
 // Key evidence — the engine's own cited facts
 // ---------------------------------------------------------------------------
 
-function KeyEvidenceCard({ recommendation }: { recommendation: AIRecommendationRecord }) {
+function KeyEvidenceCard({
+  recommendation,
+  labelById,
+}: {
+  recommendation: AIRecommendationRecord;
+  labelById: Record<string, string>;
+}) {
   if (recommendation.key_evidence.length === 0) return null;
   return (
     <Card>
@@ -137,7 +160,7 @@ function KeyEvidenceCard({ recommendation }: { recommendation: AIRecommendationR
         {recommendation.key_evidence.map((e, i) => (
           <div key={i} style={{ fontSize: "var(--text-sm)", color: "var(--grey-800)", display: "flex", gap: 8, padding: "4px 0", borderBottom: "1px solid var(--border-default)" }}>
             <span style={{ color: ACCENT, flexShrink: 0 }}>—</span>
-            {e}
+            <span><HighlightedNarrative text={e} labelById={labelById} /></span>
           </div>
         ))}
       </div>

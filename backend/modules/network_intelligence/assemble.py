@@ -277,7 +277,11 @@ def assemble_dossier(
         dra_trigger_score_band=case.dra_trigger_score_band,
         dra_primary_driver=case.dra_primary_driver,
         total_alerts=case.total_alerts,
-        alert_narratives=[f"{a.alert_type} ({a.rule_id}): {a.alert_narrative}" for a in alerts],
+        alert_narratives=[
+            f"{a.alert_type or 'Unspecified alert type'} ({a.rule_id}): "
+            f"{a.alert_narrative or a.rule_description or 'no narrative on file'}"
+            for a in alerts
+        ],
         entities=dossier_entities,
         edges=[_dossier_edge(e) for e in graph_edges],
         patterns=[

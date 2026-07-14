@@ -35,7 +35,7 @@ const BOOLEAN_FIELDS = {
   ],
   patterns: ["dra_corroborated"],
   pattern_transaction_bridge: [],
-  network_graph_nodes: ["is_supernode", "pattern_participant"],
+  network_graph_nodes: ["is_supernode", "pattern_participant", "is_risky", "has_deeper_risk"],
   network_graph_edges: [],
   case_network_summary: [
     "circular_flow_flag", "structuring_flag", "pass_through_flag",

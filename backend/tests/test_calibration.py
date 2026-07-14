@@ -25,6 +25,7 @@ import os
 import pytest
 
 from backend.datastore import repository
+from backend.llm.client import effective_temperature
 from backend.pipeline_graph.graph import run_pipeline
 from backend.seed import main as seed_main
 
@@ -166,13 +167,13 @@ def test_c011_lands_sar_via_cross_case_and_pep_exposure(capsys):
     reason="live LLM smoke check only runs when OPENAI_API_KEY is configured",
 )
 def test_llm_assessment_round_trips_structured_output_live():
-    """Loose, non-calibration smoke check: confirms the real LLM call (temperature
-    0, structured output) actually round-trips into a well-formed AIRecommendation
-    end-to-end, without asserting a specific decision."""
+    """Loose, non-calibration smoke check: confirms the real LLM call (structured
+    output) actually round-trips into a well-formed AIRecommendation end-to-end,
+    without asserting a specific decision."""
     result = run_pipeline(C002)
     recommendation = result["recommendation"]
     assert recommendation.model_used != "deterministic-fallback"
-    assert recommendation.temperature == 0.0
+    assert recommendation.temperature == effective_temperature(recommendation.model_used)
     assert recommendation.decision in {"SAR", "EDD", "Dismiss"}
     assert 0.5 <= recommendation.confidence <= 0.99
     assert 0 <= recommendation.ai_risk_score <= 100

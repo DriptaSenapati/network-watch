@@ -23,6 +23,7 @@ from pydantic import BaseModel
 from backend.datastore.client import container_fields, get_connection
 from backend.models.base import Alert, Case, CorrespondentTransaction, Customer, Transaction
 from backend.models.canonical_entity import CanonicalEntity
+from backend.models.copilot import ChunkEmbedding
 from backend.models.enrichment import (
     AuditTrailEntry,
     CounterpartyEnrichment,
@@ -359,10 +360,25 @@ def list_audit_trail_for_case(case_id: str) -> list[AuditTrailEntry]:
     return _find_many("audit_trail", {"case_id": case_id}, AuditTrailEntry)
 
 
+def upsert_chunk_embedding(embedding: ChunkEmbedding) -> None:
+    _upsert("copilot_chunk_embeddings", "embedding_id", embedding)
+
+
+def list_chunk_embeddings_for_case(case_id: str) -> list[ChunkEmbedding]:
+    return _find_many("copilot_chunk_embeddings", {"case_id": case_id}, ChunkEmbedding)
+
+
+def delete_chunk_embeddings_for_case(case_id: str) -> None:
+    """Cleared and fully rewritten on every index_case() run — vectors are cheap
+    to recompute in bulk but easy to get subtly stale if left to merge with a
+    prior run's rows (e.g. a chunk_id that no longer exists this run)."""
+    _delete_many("copilot_chunk_embeddings", {"case_id": case_id})
+
+
 _RUNTIME_COLLECTIONS = (
     "canonical_entities", "counterparty_enrichment", "patterns", "pattern_transaction_bridge",
     "network_graph_nodes", "network_graph_edges", "case_network_summary", "ai_recommendations",
-    "sar_filings", "audit_trail",
+    "sar_filings", "audit_trail", "copilot_chunk_embeddings",
 )
 
 

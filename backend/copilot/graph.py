@@ -4,6 +4,18 @@ persisted its results. Reads only already-persisted collections
 (case_network_summary, ai_recommendations, network_graph_nodes/edges, patterns) and
 never re-enters pipeline_graph — answering a question must not re-run entity
 consolidation or scoring, only read what was already decided.
+
+Context assembly is a RAG pipeline, not a fixed dump: chunking.py splits a case's
+persisted data into small per-fact chunks, retrieval.py ranks and selects only the
+chunks relevant to the investigator's specific question, and only that subset is
+what the answer step ever sees. Embeddings-based ranking reads chunk vectors from
+the local vector store (copilot_chunk_embeddings) that indexing.py already built
+when the pipeline last ran for this case — a question only ever costs one small
+embeddings call for itself, never a re-embed of the whole case — falling back to a
+local TF-IDF ranking when no OpenAI client is available or no index exists yet.
+This keeps the prompt scoped to the question instead of growing without bound as a
+case's network grows, and lets the deterministic fallback answer stay genuinely
+about the question too, not just a raw data dump.
 """
 from __future__ import annotations
 
@@ -11,7 +23,8 @@ from typing import Optional, TypedDict
 
 from langgraph.graph import END, StateGraph
 
-from backend.datastore import repository
+from backend.copilot.chunking import build_case_chunks
+from backend.copilot.retrieval import retrieve
 from backend.llm.client import DEFAULT_MODEL, get_openai_client
 
 
@@ -22,96 +35,60 @@ class CopilotState(TypedDict):
     answer: Optional[str]
 
 
-def _build_context_text(case_id: str) -> str:
-    case = repository.get_case(case_id)
-    if case is None:
-        return f"No case found with id {case_id}."
-    customer = repository.get_customer(case.customer_id)
-    summary = repository.get_case_network_summary(case_id)
-    recommendation = repository.get_ai_recommendation_for_case(case_id)
-    patterns = repository.list_patterns_for_case(case_id)
-    nodes = repository.list_graph_nodes_for_case(case_id)
-    edges = repository.list_graph_edges_for_case(case_id)
-
-    lines = [
-        f"Case {case.case_id} ({case.case_reference}), subject: {customer.full_name if customer else case.customer_id}",
-        f"Case type: {case.case_type} / {case.case_subtype}, status: {case.case_status}",
-        f"DRA trigger score: {case.dra_trigger_score} ({case.dra_trigger_score_band})",
-    ]
-    if summary:
-        lines.append(
-            f"Network signals: watchlist_hits={summary.watchlist_hit_count}, "
-            f"circular_flow={summary.circular_flow_flag}, structuring={summary.structuring_flag}, "
-            f"pass_through={summary.pass_through_flag}, mule_fan_in={summary.mule_fan_in_flag}, "
-            f"cross_case={summary.cross_case_flag}"
-        )
-        lines.append(
-            f"Graph: tier1_nodes={summary.tier1_node_count}, "
-            f"tier2_supernodes={summary.tier2_supernode_count}, prior_case_links={summary.prior_case_link_count}, "
-            f"cross_case_links={summary.cross_case_link_count}"
-        )
-    if recommendation:
-        lines.append(
-            f"AI decision: {recommendation.decision} (confidence {recommendation.confidence}, "
-            f"AI risk score {recommendation.ai_risk_score}, overall risk {recommendation.overall_risk_level})"
-        )
-        lines.append(f"Executive summary: {recommendation.executive_summary}")
-        for evidence in recommendation.key_evidence:
-            lines.append(f"Evidence: {evidence}")
-    for p in patterns:
-        lines.append(f"Pattern {p.pattern_type} (weight {p.pattern_weight}): {p.description}")
-    for n in nodes:
-        lines.append(
-            f"Node [{n.entity_type}] {n.label} hop={n.hop} tier={n.visibility_tier} "
-            f"watchlist={n.watchlist_flags} pattern_participant={n.pattern_participant} "
-            f"llm_risk_level={n.llm_risk_level}"
-        )
-    for e in edges:
-        lines.append(
-            f"Edge {e.source_node_id} -> {e.target_node_id} ({e.edge_kind}): {e.txn_count} txns, "
-            f"${e.total_amount_usd:,.0f}, llm_risk_level={e.llm_risk_level}"
-        )
-
-    return "\n".join(lines)
-
-
 def build_context_node(state: CopilotState) -> dict:
-    return {"context_text": _build_context_text(state["case_id"])}
-
-
-def _answer_via_openai(question: str, context_text: str) -> Optional[str]:
+    case_id = state["case_id"]
+    chunks = build_case_chunks(case_id)
     client = get_openai_client()
-    if client is None:
-        return None
+    selected = retrieve(client, state["question"], chunks, case_id=case_id)
+    return {"context_text": "\n".join(c.text for c in selected)}
+
+
+def _answer_via_openai(client, question: str, context_text: str) -> Optional[str]:
     try:
         prompt = (
             "You are an AML investigator's AI assistant. Answer the investigator's question "
-            "using ONLY the case data below — do not invent facts, and do not recompute "
-            "any score or decision, just report what was already found.\n\n"
-            f"Case data:\n{context_text}\n\nQuestion: {question}"
+            "using ONLY the case facts below — do not invent facts, and do not recompute "
+            "any score or decision, just report what was already found. These facts were "
+            "retrieved as the ones most relevant to this specific question, out of a larger "
+            "case record — if something the question asks about genuinely isn't among them, "
+            "say so rather than guessing.\n\n"
+            f"Retrieved case facts:\n{context_text}\n\nQuestion: {question}"
         )
+        # GPT-5-family models reject an explicit temperature (only run at their
+        # default) and use max_completion_tokens instead of the legacy max_tokens —
+        # same quirk complete_structured() already handles for the risk-decision
+        # call; mirrored here since this is a plain (non-structured-output) call.
+        kwargs: dict = {"max_completion_tokens": 600}
+        if not DEFAULT_MODEL.startswith("gpt-5"):
+            kwargs["temperature"] = 0.2
         response = client.chat.completions.create(
             model=DEFAULT_MODEL,
             messages=[{"role": "user", "content": prompt}],
-            temperature=0.2,
-            max_tokens=400,
+            **kwargs,
         )
         return response.choices[0].message.content
     except Exception:
         return None
 
 
-def _answer_deterministic(question: str, context_text: str) -> str:
-    return (
-        f"No LLM configured — returning raw case context for your question ({question!r}):\n\n"
-        f"{context_text}"
+def _answer_deterministic(question: str, context_text: str, *, llm_configured: bool) -> str:
+    # Distinguishes "no API key at all" from "a client exists but the call failed"
+    # (rate limit, transient API error, etc.) — conflating the two into one "No LLM
+    # configured" message hides a real, fixable failure behind a wrong diagnosis.
+    prefix = (
+        "No LLM configured — returning the retrieved case facts for your question"
+        if not llm_configured else
+        "AI assistant call failed — returning the retrieved case facts for your question"
     )
+    return f"{prefix} ({question!r}):\n\n{context_text}"
 
 
 def answer_node(state: CopilotState) -> dict:
-    answer = _answer_via_openai(state["question"], state["context_text"] or "")
+    context_text = state["context_text"] or ""
+    client = get_openai_client()
+    answer = _answer_via_openai(client, state["question"], context_text) if client is not None else None
     if answer is None:
-        answer = _answer_deterministic(state["question"], state["context_text"] or "")
+        answer = _answer_deterministic(state["question"], context_text, llm_configured=client is not None)
     return {"answer": answer}
 
 

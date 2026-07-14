@@ -92,6 +92,22 @@ const LLM_RISK_RING_COLOR: Record<string, string> = {
 
 const LEVEL_SIZE_BONUS: Record<RiskLevel, number> = { Critical: 30, High: 22, Medium: 10, Low: 0 };
 
+// A double-click never reveals more than this many individual nodes at once — past
+// this, the rest collapse into one "+N" club node so a high-fan-out node (a large
+// supernode, or a hop with many candidates) can't flood the canvas. The club's own
+// double-click opens a transaction list instead of expanding further.
+const TOP_N_CAP = 9;
+
+type SyntheticNode = {
+  id: string;
+  label: string;
+  kind: "member" | "club";
+  parentId: string;
+  parentHop: number;
+  txns: TransactionRecord[];
+  totalUsd: number;
+};
+
 // Reserved exclusively for "this is the current selection" — ink-black appears
 // nowhere else in the entity-type, risk-level, or pattern-category palettes, so a
 // selected element never reads as just another color-coded state.
@@ -138,8 +154,214 @@ export function NetworkGraphView({
   const [txnDialogOpen, setTxnDialogOpen] = useState(false);
   const [hoverTip, setHoverTip] = useState<{ x: number; y: number; text: string } | null>(null);
 
+  // Default rendering frontier is hop<=2, same as before deep expansion existed —
+  // hop 3+ nodes (only created when a hop-2+ node was itself risky, or explicitly
+  // expanded — see build.py::_expand_deep_network) start hidden and are revealed
+  // progressively by double-clicking, never fetched again (the API already
+  // returned the full graph in one response, same "no refetch on expand" contract
+  // Tier-2 supernode expansion already relies on).
+  const [revealedNodeIds, setRevealedNodeIds] = useState<Set<string>>(
+    () => new Set(nodes.filter((n) => n.hop <= 2).map((n) => n.node_id)),
+  );
+  const revealedRef = useRef(revealedNodeIds);
+  useEffect(() => {
+    revealedRef.current = revealedNodeIds;
+  }, [revealedNodeIds]);
+
   const nodeById = useMemo(() => new Map(nodes.map((n) => [n.node_id, n])), [nodes]);
   const subjectNode = useMemo(() => nodes.find((n) => n.entity_type === "SUBJECT"), [nodes]);
+
+  // A node has "hidden risk" if has_deeper_risk is true and at least one of its own
+  // edges leads to a node not currently revealed — i.e. there's an unexplored risky
+  // trail past this exact node, not just somewhere in the graph. Recomputed as
+  // nodes get revealed, so a node stops signaling this once its own risky branch has
+  // actually been opened up.
+  const hiddenRiskByNodeId = useMemo(() => {
+    const map = new Map<string, boolean>();
+    for (const n of nodes) {
+      if (!revealedNodeIds.has(n.node_id) || !n.has_deeper_risk) {
+        map.set(n.node_id, false);
+        continue;
+      }
+      const hasHiddenNeighbor = edges.some(
+        (e) =>
+          (e.source_node_id === n.node_id && !revealedNodeIds.has(e.target_node_id)) ||
+          (e.target_node_id === n.node_id && !revealedNodeIds.has(e.source_node_id)),
+      );
+      map.set(n.node_id, hasHiddenNeighbor);
+    }
+    return map;
+  }, [nodes, edges, revealedNodeIds]);
+  const hiddenRiskRef = useRef(hiddenRiskByNodeId);
+  useEffect(() => {
+    hiddenRiskRef.current = hiddenRiskByNodeId;
+  }, [hiddenRiskByNodeId]);
+
+  // Every non-prior-case-link edge touching each real node, for hop-reveal
+  // candidate lookups. `nodes`/`edges` are stable for the lifetime of one mount
+  // (a full remount happens on case navigation), so this — and the
+  // neighborCandidates function below that closes over it — is safe to reference
+  // directly from the mount effect's event handlers without going stale.
+  const neighborEdgesByNode = useMemo(() => {
+    const map = new Map<string, GraphEdgeRecord[]>();
+    for (const e of edges) {
+      if (e.edge_kind === "PRIOR_CASE_LINK") continue;
+      if (!map.has(e.source_node_id)) map.set(e.source_node_id, []);
+      map.get(e.source_node_id)!.push(e);
+      if (!map.has(e.target_node_id)) map.set(e.target_node_id, []);
+      map.get(e.target_node_id)!.push(e);
+    }
+    return map;
+  }, [edges]);
+
+  // Not-yet-revealed direct neighbors of a real node, sorted by aggregate edge
+  // value descending. isRiskPath = true means this specific neighbor is itself
+  // risky or is an ancestor of a risky node further out — i.e. it's the neighbor
+  // to follow to chase the amber blink.
+  function neighborCandidates(nodeId: string, revealed: Set<string>) {
+    const byNeighbor = new Map<string, { neighborId: string; valueUsd: number; isRiskPath: boolean; edgeIds: string[] }>();
+    for (const e of neighborEdgesByNode.get(nodeId) ?? []) {
+      const otherId = e.source_node_id === nodeId ? e.target_node_id : e.source_node_id;
+      if (revealed.has(otherId)) continue;
+      const other = nodeById.get(otherId);
+      if (!other) continue;
+      const existing = byNeighbor.get(otherId);
+      if (existing) {
+        existing.valueUsd += e.total_amount_usd;
+        existing.edgeIds.push(e.edge_id);
+      } else {
+        byNeighbor.set(otherId, {
+          neighborId: otherId,
+          valueUsd: e.total_amount_usd,
+          isRiskPath: other.is_risky || other.has_deeper_risk,
+          edgeIds: [e.edge_id],
+        });
+      }
+    }
+    return Array.from(byNeighbor.values()).sort((a, b) => b.valueUsd - a.valueUsd);
+  }
+
+  // A supernode has no per-entity graph nodes of its own to reveal (that's the
+  // whole point of collapsing it) — but it DOES already carry every underlying
+  // transaction on its one aggregate edge. Grouping those by raw counterparty name
+  // is enough to expand it into individual (synthetic, display-only — never
+  // persisted, never real GraphNode rows) member nodes on demand, without any
+  // backend round-trip.
+  const supernodeMemberGroups = useMemo(() => {
+    const map = new Map<string, Map<string, TransactionRecord[]>>();
+    for (const n of nodes) {
+      if (!n.is_supernode) continue;
+      const groups = new Map<string, TransactionRecord[]>();
+      for (const e of edges) {
+        if (e.source_node_id !== n.node_id && e.target_node_id !== n.node_id) continue;
+        for (const tid of e.transaction_ids) {
+          const t = transactionsById[tid];
+          if (!t) continue;
+          if (!groups.has(t.cpy_name)) groups.set(t.cpy_name, []);
+          groups.get(t.cpy_name)!.push(t);
+        }
+      }
+      map.set(n.node_id, groups);
+    }
+    return map;
+  }, [nodes, edges, transactionsById]);
+
+  const [expandedSupernodeIds, setExpandedSupernodeIds] = useState<Set<string>>(new Set());
+  const expandedSupernodeRef = useRef(expandedSupernodeIds);
+  useEffect(() => {
+    expandedSupernodeRef.current = expandedSupernodeIds;
+  }, [expandedSupernodeIds]);
+
+  // Per real (non-supernode) node the user has double-clicked at least once:
+  // "risk-only" = an amber-blinking node whose risky neighbor(s) were revealed but
+  // its other (non-risk) neighbors are still deliberately deferred; "full" = every
+  // candidate has now either been revealed or clubbed into a "+N" overflow node.
+  // Absent = never interacted with.
+  const [nodeExpansionStage, setNodeExpansionStage] = useState<Map<string, "risk-only" | "full">>(new Map());
+  const nodeExpansionStageRef = useRef(nodeExpansionStage);
+  useEffect(() => {
+    nodeExpansionStageRef.current = nodeExpansionStage;
+  }, [nodeExpansionStage]);
+
+  const [toast, setToast] = useState<string | null>(null);
+  useEffect(() => {
+    if (!toast) return;
+    const t = setTimeout(() => setToast(null), 3000);
+    return () => clearTimeout(t);
+  }, [toast]);
+
+  const [selectedSynthetic, setSelectedSynthetic] = useState<SyntheticNode | null>(null);
+  const [clubDialog, setClubDialog] = useState<{ label: string; txns: TransactionRecord[] } | null>(null);
+
+  // Set right before a reveal/expand state update so the resync effect below knows
+  // which node to keep centered — read once, then cleared. Not used for pure
+  // detail/toast interactions, which never touch the Cytoscape element set.
+  const pendingExpandAnchorRef = useRef<string | null>(null);
+  // The mount effect's own cytoscape({...layout}) call already lays out the
+  // initial graph; this skips a redundant duplicate full layout on this effect's
+  // first firing (which always happens once right after mount).
+  const isFirstSyncRef = useRef(true);
+  // Manual double-tap tracking (see the "tap" node handler below) — used instead
+  // of Cytoscape's own 'dbltap' event, whose built-in timing/pixel-tolerance
+  // gesture detection doesn't fire reliably for every double-click in practice.
+  const lastNodeTapRef = useRef<{ id: string; time: number } | null>(null);
+
+  // Every synthetic (display-only, never persisted) node currently shown: capped
+  // top-N supernode members + their overflow club, and any hop-reveal overflow
+  // club for a real node whose expansion has reached the "full" stage. One shared
+  // map drives rendering, hover, click-detail, and the club's own double-click —
+  // so both expansion paths (supernode and hop-reveal) get identical treatment.
+  const syntheticNodesById = useMemo(() => {
+    const map = new Map<string, SyntheticNode>();
+
+    for (const n of nodes) {
+      if (!n.is_supernode || !expandedSupernodeIds.has(n.node_id)) continue;
+      const groups = supernodeMemberGroups.get(n.node_id);
+      if (!groups) continue;
+      const entries = Array.from(groups.entries())
+        .map(([cpyName, txns]) => ({ cpyName, txns, totalUsd: txns.reduce((s, t) => s + t.amount_usd, 0) }))
+        .sort((a, b) => b.totalUsd - a.totalUsd);
+      const shown = entries.slice(0, TOP_N_CAP);
+      const overflow = entries.slice(TOP_N_CAP);
+      for (const entry of shown) {
+        const id = `SN::${n.node_id}::${entry.cpyName}`;
+        map.set(id, { id, label: entry.cpyName, kind: "member", parentId: n.node_id, parentHop: n.hop, txns: entry.txns, totalUsd: entry.totalUsd });
+      }
+      if (overflow.length > 0) {
+        const txns = overflow.flatMap((e) => e.txns);
+        const id = `CLUB::${n.node_id}`;
+        map.set(id, {
+          id, label: `+${overflow.length} more counterparties`, kind: "club", parentId: n.node_id, parentHop: n.hop,
+          txns, totalUsd: txns.reduce((s, t) => s + t.amount_usd, 0),
+        });
+      }
+    }
+
+    for (const [parentId, stage] of nodeExpansionStage) {
+      if (stage !== "full") continue;
+      const leftover = neighborCandidates(parentId, revealedNodeIds);
+      if (leftover.length === 0) continue;
+      const parent = nodeById.get(parentId);
+      const txns = leftover.flatMap((c) =>
+        c.edgeIds.flatMap((eid) => {
+          const edge = edges.find((e) => e.edge_id === eid);
+          return edge ? edge.transaction_ids.map((tid) => transactionsById[tid]).filter((t): t is TransactionRecord => !!t) : [];
+        }),
+      );
+      const id = `CLUB::${parentId}`;
+      map.set(id, {
+        id, label: `+${leftover.length} more connection${leftover.length === 1 ? "" : "s"}`, kind: "club",
+        parentId, parentHop: parent?.hop ?? 0, txns, totalUsd: txns.reduce((s, t) => s + t.amount_usd, 0),
+      });
+    }
+
+    return map;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [nodes, edges, expandedSupernodeIds, supernodeMemberGroups, nodeExpansionStage, revealedNodeIds, nodeById, transactionsById]);
+  const syntheticRef = useRef(syntheticNodesById);
+  useEffect(() => {
+    syntheticRef.current = syntheticNodesById;
+  }, [syntheticNodesById]);
 
   // Which pattern(s) each node belongs to. network_construction already flags
   // pattern_participant reliably on subject/entity nodes; participant_node_ids
@@ -241,6 +463,7 @@ export function NetworkGraphView({
   const elements = useMemo((): ElementDefinition[] => {
     const els: ElementDefinition[] = [];
     for (const n of nodes) {
+      if (!revealedNodeIds.has(n.node_id)) continue;
       const info = nodeInfo.get(n.node_id)!;
       const patternIdsForNode = Array.from(nodePatternIds.get(n.node_id) ?? []);
       const isSubject = n.entity_type === "SUBJECT";
@@ -294,10 +517,12 @@ export function NetworkGraphView({
           borderWidth: isSupernode ? 2 : (llmRingColor ? 3 : 0),
           borderStyle: isSupernode ? "dashed" : "solid",
           patternIds: patternIdsForNode,
+          labelFontSize: 10,
         },
       });
     }
     for (const e of edges) {
+      if (!revealedNodeIds.has(e.source_node_id) || !revealedNodeIds.has(e.target_node_id)) continue;
       const info = edgeInfo.get(e.edge_id)!;
       const isCorrespondentLeg = e.edge_kind === "CORRESPONDENT_LEG";
       const width = e.edge_kind === "PRIOR_CASE_LINK" || isCorrespondentLeg ? 1.5 : 1 + (e.txn_count / maxTxnCount) * 4;
@@ -320,8 +545,118 @@ export function NetworkGraphView({
         },
       });
     }
+    // Synthetic nodes/edges (supernode members + either kind's "+N" overflow club)
+    // — display-only, never persisted. hopOverride drives the concentric layout
+    // below since these ids aren't in `nodeById`. A club renders slightly larger
+    // with a dashed border so it visually reads as "more behind this," distinct
+    // from an individual member.
+    for (const sn of syntheticNodesById.values()) {
+      if (!revealedNodeIds.has(sn.parentId)) continue;
+      const isClub = sn.kind === "club";
+      els.push({
+        data: {
+          id: sn.id,
+          kind: "node",
+          label: sn.label,
+          shape: isClub ? "round-rectangle" : "ellipse",
+          icon: isClub ? "" : nodeIconDataUri("individual", HEX.grey400),
+          iconScale: "80%",
+          size: isClub ? 30 : 22,
+          fill: HEX.white,
+          bgOpacity: isClub ? 1 : 0,
+          borderColor: HEX.grey400,
+          borderWidth: isClub ? 2 : 0,
+          borderStyle: isClub ? "dashed" : "solid",
+          patternIds: [],
+          labelFontSize: 8,
+          hopOverride: sn.parentHop + 1,
+        },
+      });
+      els.push({
+        data: {
+          id: `${sn.id}::EDGE`,
+          kind: "edge",
+          source: sn.parentId,
+          target: sn.id,
+          width: 1,
+          color: HEX.grey400,
+          lineStyle: "dotted",
+          targetArrow: "none",
+          sourceArrow: "none",
+          patternIds: [],
+        },
+      });
+    }
     return els;
-  }, [nodes, edges, nodeInfo, edgeInfo, nodePatternIds, patterns, detailsByNodeId, maxTxnCount, subjectKind]);
+  }, [
+    nodes, edges, nodeInfo, edgeInfo, nodePatternIds, patterns, detailsByNodeId, maxTxnCount, subjectKind,
+    revealedNodeIds, syntheticNodesById,
+  ]);
+
+  // Double-click-on-a-node handling, factored out of the tap handler below and
+  // driven entirely by refs (never a directly-closed-over state value) so it's
+  // always correct regardless of when its enclosing event handler closure was
+  // captured — the mount effect below registers Cytoscape listeners exactly once,
+  // so anything they read that isn't a ref would otherwise silently stay frozen at
+  // its first-render value forever. Three cases: (1) a supernode toggles its
+  // (capped, top-value) member nodes open/closed; (2) a "+N" club — supernode
+  // overflow or hop-reveal overflow — opens a transaction list instead of
+  // expanding further, since it's already the deliberately-collapsed tail end;
+  // (3) a real node reveals its own not-yet-revealed neighbors, capped at
+  // TOP_N_CAP by value, clubbing the rest — except when the node is
+  // amber-blinking, where the *first* click reveals only the neighbor(s) on the
+  // path to the known hidden risk (never clubbing the uninvolved ones on that same
+  // click); a second click on the same node then reveals/clubs whatever's left. A
+  // click that finds nothing left to reveal toasts instead of silently doing
+  // nothing.
+  function handleNodeExpand(id: string) {
+    const synthetic = syntheticRef.current.get(id);
+    if (synthetic) {
+      if (synthetic.kind === "club") setClubDialog({ label: synthetic.label, txns: synthetic.txns });
+      return;
+    }
+
+    const node = nodeById.get(id);
+    if (node?.is_supernode) {
+      const opening = !expandedSupernodeRef.current.has(id);
+      if (opening) pendingExpandAnchorRef.current = id;
+      setExpandedSupernodeIds((prev) => {
+        const next = new Set(prev);
+        if (next.has(id)) next.delete(id);
+        else next.add(id);
+        return next;
+      });
+      return;
+    }
+
+    const candidates = neighborCandidates(id, revealedRef.current);
+    if (candidates.length === 0) {
+      setToast(`No further connections found for "${node?.label ?? id}".`);
+      return;
+    }
+
+    const stage = nodeExpansionStageRef.current.get(id);
+    const isBlinking = hiddenRiskRef.current.get(id) === true;
+    let toReveal: string[];
+    let nextStage: "risk-only" | "full";
+
+    if (!stage && isBlinking) {
+      const riskPath = candidates.filter((c) => c.isRiskPath).map((c) => c.neighborId);
+      toReveal = riskPath.length > 0 ? riskPath : candidates.slice(0, TOP_N_CAP).map((c) => c.neighborId);
+      nextStage = toReveal.length < candidates.length ? "risk-only" : "full";
+    } else {
+      toReveal = candidates.slice(0, TOP_N_CAP).map((c) => c.neighborId);
+      nextStage = "full";
+    }
+
+    pendingExpandAnchorRef.current = id;
+    setRevealedNodeIds((prev) => {
+      const next = new Set(prev);
+      toReveal.forEach((nid) => next.add(nid));
+      return next;
+    });
+    setNodeExpansionStage((prev) => new Map(prev).set(id, nextStage));
+  }
 
   // Init Cytoscape once per mount (App Router remounts this component on
   // case navigation, so a fresh instance per case is correct, not wasteful).
@@ -349,7 +684,7 @@ export function NetworkGraphView({
             "text-valign": "bottom",
             "text-halign": "center",
             "text-margin-y": 8,
-            "font-size": 10,
+            "font-size": "data(labelFontSize)",
             "font-weight": 600,
             "font-family": "Inter, sans-serif",
             color: HEX.ink,
@@ -390,7 +725,8 @@ export function NetworkGraphView({
       ] as any,
       layout: {
         name: "concentric",
-        concentric: (node: cytoscape.NodeSingular) => 100 - (nodeById.get(node.id())?.hop ?? 0) * 10,
+        concentric: (node: cytoscape.NodeSingular) =>
+          100 - (nodeById.get(node.id())?.hop ?? (node.data("hopOverride") as number | undefined) ?? 4) * 10,
         levelWidth: () => 1,
         minNodeSpacing: 45,
         animate: false,
@@ -400,16 +736,64 @@ export function NetworkGraphView({
     });
     cyRef.current = cy;
 
-    cy.on("tap", "node", (evt: EventObject) => setSelection({ kind: "node", id: evt.target.id() }));
-    cy.on("tap", "edge", (evt: EventObject) => setSelection({ kind: "edge", id: evt.target.id() }));
-    cy.on("tap", (evt: EventObject) => {
-      if (evt.target === cy) setSelection(null);
+    cy.on("tap", "node", (evt: EventObject) => {
+      const id = evt.target.id();
+
+      // Manual double-tap detection, independent of Cytoscape's own built-in
+      // 'dbltap' gesture (kept below too, belt-and-braces) — both route through
+      // the same handleNodeExpand, so whichever fires first wins and the other is
+      // a no-op re-entry into the same logic.
+      const now = Date.now();
+      const last = lastNodeTapRef.current;
+      lastNodeTapRef.current = { id, time: now };
+      if (last && last.id === id && now - last.time < 400) {
+        lastNodeTapRef.current = null;
+        handleNodeExpand(id);
+        return;
+      }
+
+      const synthetic = syntheticRef.current.get(id);
+      if (synthetic) {
+        setSelectedSynthetic(synthetic);
+        setSelection(null);
+        return;
+      }
+      setSelectedSynthetic(null);
+      setSelection({ kind: "node", id });
     });
+    cy.on("tap", "edge", (evt: EventObject) => {
+      setSelectedSynthetic(null);
+      setSelection({ kind: "edge", id: evt.target.id() });
+    });
+    cy.on("tap", (evt: EventObject) => {
+      if (evt.target === cy) {
+        setSelection(null);
+        setSelectedSynthetic(null);
+      }
+    });
+    // Double-click detection and its full expand/club/toast behavior live in
+    // handleNodeExpand above and are driven entirely by the manual tap-timing
+    // check inside the "tap" handler — deliberately NOT also wired to Cytoscape's
+    // own 'dbltap' event, since both firing for the same physical double-click
+    // would invoke handleNodeExpand twice in a row (revealing two batches at once
+    // instead of one).
     cy.on("mouseover", "node", (evt: EventObject) => {
       const n = evt.target;
-      const info = nodeInfo.get(n.id());
+      const id = n.id();
+      const synthetic = syntheticRef.current.get(id);
+      if (synthetic) {
+        const rp = toRendered(cy, n.position());
+        const hint = synthetic.kind === "club" ? " · double-click to view" : " · low risk (collapsed, routine)";
+        setHoverTip({
+          x: rp.x, y: rp.y - n.data("size") / 2 - 10,
+          text: `${synthetic.label} · ${synthetic.txns.length} txn(s) · $${synthetic.totalUsd.toLocaleString()}${hint}`,
+        });
+        return;
+      }
+      const info = nodeInfo.get(id);
       const rp = toRendered(cy, n.position());
-      setHoverTip({ x: rp.x, y: rp.y - n.data("size") / 2 - 10, text: `${n.data("label")} · ${info?.level ?? "—"} risk` });
+      const hint = hiddenRiskRef.current.get(id) ? " · risk further out — double-click to expand" : "";
+      setHoverTip({ x: rp.x, y: rp.y - n.data("size") / 2 - 10, text: `${n.data("label")} · ${info?.level ?? "—"} risk${hint}` });
     });
     cy.on("mouseout", "node", () => setHoverTip(null));
     cy.on("mouseover", "edge", (evt: EventObject) => {
@@ -434,6 +818,105 @@ export function NetworkGraphView({
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Re-syncs the live Cytoscape instance whenever the revealed/expanded/clubbed set
+  // changes. The instance itself is created once above; this pushes the new
+  // `elements` in and, unlike before, does NOT re-run a full-graph layout on every
+  // change — that was the "flooding" a double-click used to cause (the whole graph
+  // re-laying-out and zooming out to fit everything, every single click). Instead:
+  // brand-new nodes are placed in a small circle around whichever node the user
+  // just double-clicked (pendingExpandAnchorRef), every other node keeps its
+  // current position untouched, and the camera scopes to just the anchor + its new
+  // neighbors — "center that node and show its edges around it," not the whole
+  // canvas. The very first firing (right after mount) is skipped entirely since
+  // the mount effect's own initial layout already handled it.
+  useEffect(() => {
+    const cy = cyRef.current;
+    if (!cy) return;
+
+    const anchor = pendingExpandAnchorRef.current;
+    pendingExpandAnchorRef.current = null;
+
+    const wasFirst = isFirstSyncRef.current;
+    isFirstSyncRef.current = false;
+
+    const prevNodeIds = new Set(cy.nodes().map((n) => n.id()));
+    cy.json({ elements });
+    if (wasFirst) return;
+
+    if (!anchor) return;
+    const anchorEle = cy.getElementById(anchor);
+    if (!anchorEle.length) return;
+
+    const newIds = elements
+      .filter((el) => el.data.kind === "node" && !prevNodeIds.has(el.data.id as string))
+      .map((el) => el.data.id as string);
+
+    let scope = anchorEle;
+    if (newIds.length > 0) {
+      const center = anchorEle.position();
+      const radius = 90;
+      newIds.forEach((id, i) => {
+        const angle = (2 * Math.PI * i) / newIds.length;
+        const ele = cy.getElementById(id);
+        if (ele.length) ele.position({ x: center.x + radius * Math.cos(angle), y: center.y + radius * Math.sin(angle) });
+        scope = scope.union(ele);
+      });
+    }
+    cy.animate({ fit: { eles: scope, padding: 70 } }, { duration: 350 });
+  }, [elements]);
+
+  // Amber "blink" for a node with unexplored risk further along its own branch —
+  // applied as a raw setInterval style toggle on just the affected node ids,
+  // deliberately outside the elements/cy.json sync path above so it never triggers
+  // a relayout. Skips the currently-selected node so it doesn't fight the
+  // selection effect's own inline border styling.
+  const blinkingNodeIds = useMemo(
+    () =>
+      nodes
+        .filter((n) => n.node_id !== selection?.id && hiddenRiskByNodeId.get(n.node_id))
+        .map((n) => n.node_id),
+    [nodes, hiddenRiskByNodeId, selection],
+  );
+  useEffect(() => {
+    const cy = cyRef.current;
+    if (!cy || blinkingNodeIds.length === 0) return;
+    const AMBER = HEX.edd;
+    let on = false;
+    const clear = () => {
+      cy.batch(() => {
+        for (const id of blinkingNodeIds) {
+          const ele = cy.getElementById(id);
+          if (ele && ele.length) ele.removeStyle("border-width border-color underlay-color underlay-opacity underlay-padding");
+        }
+      });
+    };
+    const tick = () => {
+      on = !on;
+      cy.batch(() => {
+        for (const id of blinkingNodeIds) {
+          const ele = cy.getElementById(id);
+          if (!ele || !ele.length) continue;
+          if (on) {
+            ele.style({
+              "border-width": 4,
+              "border-color": AMBER,
+              "underlay-color": AMBER,
+              "underlay-opacity": 0.28,
+              "underlay-padding": 6,
+            });
+          } else {
+            ele.removeStyle("border-width border-color underlay-color underlay-opacity underlay-padding");
+          }
+        }
+      });
+    };
+    const interval = setInterval(tick, 650);
+    return () => {
+      clearInterval(interval);
+      clear();
+    };
+  }, [blinkingNodeIds]);
 
   // Pattern-focus dimming, driven purely by JS data lookups (not CSS selectors,
   // which can't match array-valued data cleanly).
@@ -508,7 +991,7 @@ export function NetworkGraphView({
     : pathEdges.map((e) => ({ edge: e, isDirect: e.source_node_id === subjectNode?.node_id || e.target_node_id === subjectNode?.node_id }));
 
   return (
-    <div style={{ display: "flex", height: "calc(100vh - 232px)" }}>
+    <div style={{ display: "flex", height: "calc(100vh - 232px)", position: "relative" }}>
       <div
         style={{
           width: 260,
@@ -554,6 +1037,18 @@ export function NetworkGraphView({
                 width: 14,
                 height: 14,
                 borderRadius: "50%",
+                border: `3px solid ${HEX.edd}`,
+                flexShrink: 0,
+              }}
+            />
+            Blinking amber = risky trail beyond this node — double-click to expand
+          </div>
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <span
+              style={{
+                width: 14,
+                height: 14,
+                borderRadius: "50%",
                 border: `3px solid ${SELECTION_COLOR}`,
                 boxShadow: `0 0 0 3px ${SELECTION_COLOR}2e`,
                 flexShrink: 0,
@@ -587,7 +1082,12 @@ export function NetworkGraphView({
             <span style={{ width: 20, height: 0, borderTop: "3px solid var(--risk-sar)" }} />
             FATF-blacklist transaction
           </div>
-          <div style={{ fontSize: "var(--text-2xs)", color: "var(--text-secondary)", marginTop: 2 }}>Click any node or edge for full detail.</div>
+          <div style={{ fontSize: "var(--text-2xs)", color: "var(--text-secondary)", marginTop: 2 }}>
+            Click any node or edge for full detail. Double-click a node to reveal its own further connections
+            (top {TOP_N_CAP} by value; the rest club into a &ldquo;+N&rdquo; node — double-click that to view its
+            transactions) — a supernode expands the same way (double-click again to collapse it), and a node blinking
+            amber opens its risky connection first. A toast appears if nothing further exists to reveal.
+          </div>
           {patterns.length > 0 && (
             <>
               <div style={{ height: 1, background: "var(--border-default)", margin: "4px 0" }} />
@@ -688,16 +1188,50 @@ export function NetworkGraphView({
         </div>
       </div>
 
-      {(selected || selectedEdge) && (
+      {(selected || selectedEdge || selectedSynthetic) && (
         <div style={{ width: 380, borderLeft: "1px solid var(--border-default)", background: "#fff", padding: 20, flexShrink: 0, overflowY: "auto" }}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", marginBottom: 14 }}>
             <div style={{ fontSize: "var(--text-lg)", fontWeight: 700 }}>
-              {selected ? selected.label : `${nodeById.get(selectedEdge!.source_node_id)?.label ?? ""} ↔ ${nodeById.get(selectedEdge!.target_node_id)?.label ?? ""}`}
+              {selected
+                ? selected.label
+                : selectedSynthetic
+                ? selectedSynthetic.label
+                : `${nodeById.get(selectedEdge!.source_node_id)?.label ?? ""} ↔ ${nodeById.get(selectedEdge!.target_node_id)?.label ?? ""}`}
             </div>
-            <span onClick={() => setSelection(null)} style={{ cursor: "pointer", color: "var(--text-secondary)" }}>
+            <span
+              onClick={() => {
+                setSelection(null);
+                setSelectedSynthetic(null);
+              }}
+              style={{ cursor: "pointer", color: "var(--text-secondary)" }}
+            >
               <Icon name="x" />
             </span>
           </div>
+
+          {selectedSynthetic && (
+            <>
+              <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 10 }}>
+                <Badge tone="neutral" size="sm">
+                  {selectedSynthetic.kind === "club" ? "Collapsed group" : "Low risk (collapsed, routine)"}
+                </Badge>
+              </div>
+              <div style={{ background: "var(--grey-50)", border: "1px solid var(--border-default)", borderRadius: "var(--radius-md)", padding: 14, marginBottom: 14 }}>
+                <div style={{ display: "flex", flexDirection: "column", gap: 6, marginBottom: 12 }}>
+                  <Row label="Transaction count" value={String(selectedSynthetic.txns.length)} />
+                  <Row label="Total amount" value={`$${selectedSynthetic.totalUsd.toLocaleString()}`} />
+                </div>
+                <div style={{ fontSize: "var(--text-xs)", color: "var(--grey-700)", lineHeight: "var(--leading-relaxed)", paddingTop: 8, borderTop: "1px solid var(--border-default)" }}>
+                  {selectedSynthetic.kind === "club"
+                    ? "Collapsed overflow beyond the top-value connections already shown, to keep the graph readable — never individually risk-scored."
+                    : "One of the collapsed group's individual counterparties — not individually risk-scored (that's why it was collapsed)."}
+                </div>
+              </div>
+              <Button variant="secondary" size="sm" fullWidth onClick={() => setClubDialog({ label: selectedSynthetic.label, txns: selectedSynthetic.txns })}>
+                View transactions
+              </Button>
+            </>
+          )}
 
           {selected && (
             <>
@@ -741,6 +1275,14 @@ export function NetworkGraphView({
                     />
                     <span style={{ fontSize: "var(--text-xs)", fontWeight: 700, color: "var(--text-secondary)" }}>
                       Flagged by the AI decision engine
+                    </span>
+                  </div>
+                )}
+                {hiddenRiskByNodeId.get(selected.node_id) && (
+                  <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 8 }}>
+                    <span style={{ width: 10, height: 10, borderRadius: "50%", background: HEX.edd, flexShrink: 0 }} />
+                    <span style={{ fontSize: "var(--text-xs)", fontWeight: 700, color: "var(--text-secondary)" }}>
+                      A risky node sits further along this branch — double-click to expand
                     </span>
                   </div>
                 )}
@@ -905,53 +1447,60 @@ export function NetworkGraphView({
                   )}
                   {!meta?.correspondentLeg && (meta?.stats.txns ?? []).length === 0 && <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>No underlying transactions.</div>}
                   <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                    {(meta?.stats.txns ?? []).map((t) => {
-                      const flags = riskFlagsForTxn(t);
-                      const inbound = t.debit_credit_indicator === "C";
-                      return (
-                        <div
-                          key={t.transaction_id}
-                          style={{
-                            display: "flex",
-                            alignItems: "center",
-                            justifyContent: "space-between",
-                            gap: 10,
-                            padding: "8px 10px",
-                            borderRadius: "var(--radius-sm)",
-                            background: "var(--grey-50)",
-                            border: flags.length ? "1px solid var(--risk-edd-border)" : "1px solid var(--border-default)",
-                          }}
-                        >
-                          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                            <Icon name={inbound ? "arrow-down-left" : "arrow-up-right"} size={14} color={inbound ? "var(--risk-dismiss)" : "var(--grey-600)"} />
-                            <div>
-                              <div style={{ fontSize: "var(--text-xs)", fontWeight: 600 }}>
-                                {t.transaction_date} · {t.cpy_name}
-                              </div>
-                              <div style={{ fontSize: "var(--text-2xs)", color: "var(--text-secondary)" }}>
-                                {t.transaction_type} · {t.transaction_channel}
-                              </div>
-                            </div>
-                          </div>
-                          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                            {flags.map((f) => (
-                              <Tag key={f} tone={f === "Pattern" || f === "FATF Blacklist" ? "brand" : "neutral"}>
-                                {f}
-                              </Tag>
-                            ))}
-                            <span style={{ fontSize: "var(--text-sm)", fontWeight: 700, fontVariantNumeric: "tabular-nums", minWidth: 90, textAlign: "right" }}>
-                              {inbound ? "+" : "−"}${t.amount_usd.toLocaleString()}
-                            </span>
-                          </div>
-                        </div>
-                      );
-                    })}
+                    {(meta?.stats.txns ?? []).map((t) => (
+                      <TxnRow key={t.transaction_id} t={t} />
+                    ))}
                   </div>
                 </div>
               );
             })}
           </div>
         </Dialog>
+      )}
+
+      {clubDialog && (
+        <Dialog
+          open
+          title={clubDialog.label}
+          onClose={() => setClubDialog(null)}
+          footer={
+            <Button variant="secondary" size="sm" onClick={() => setClubDialog(null)}>
+              Close
+            </Button>
+          }
+        >
+          <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)", marginBottom: 12 }}>
+            {clubDialog.txns.length} transaction(s) · ${clubDialog.txns.reduce((s, t) => s + t.amount_usd, 0).toLocaleString()} total — collapsed to
+            keep the graph readable, never individually risk-scored.
+          </div>
+          <div style={{ display: "flex", flexDirection: "column", gap: 6, maxHeight: "55vh", overflowY: "auto" }}>
+            {clubDialog.txns.length === 0 && <div style={{ fontSize: "var(--text-sm)" }}>No transactions found.</div>}
+            {clubDialog.txns.map((t) => (
+              <TxnRow key={t.transaction_id} t={t} />
+            ))}
+          </div>
+        </Dialog>
+      )}
+
+      {toast && (
+        <div
+          style={{
+            position: "absolute",
+            bottom: 24,
+            left: "50%",
+            transform: "translateX(-50%)",
+            background: "var(--ink-black)",
+            color: "#fff",
+            padding: "10px 16px",
+            borderRadius: "var(--radius-md)",
+            fontSize: "var(--text-sm)",
+            fontWeight: 600,
+            boxShadow: "var(--shadow-md, 0 4px 12px rgba(0,0,0,0.25))",
+            zIndex: 30,
+          }}
+        >
+          {toast}
+        </div>
       )}
     </div>
   );
@@ -962,6 +1511,47 @@ function Row({ label, value }: { label: string; value: string }) {
     <div style={{ display: "flex", justifyContent: "space-between", fontSize: "var(--text-xs)" }}>
       <span style={{ color: "var(--text-secondary)" }}>{label}</span>
       <span style={{ fontWeight: 600, fontVariantNumeric: "tabular-nums" }}>{value}</span>
+    </div>
+  );
+}
+
+function TxnRow({ t }: { t: TransactionRecord }) {
+  const flags = riskFlagsForTxn(t);
+  const inbound = t.debit_credit_indicator === "C";
+  return (
+    <div
+      style={{
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "space-between",
+        gap: 10,
+        padding: "8px 10px",
+        borderRadius: "var(--radius-sm)",
+        background: "var(--grey-50)",
+        border: flags.length ? "1px solid var(--risk-edd-border)" : "1px solid var(--border-default)",
+      }}
+    >
+      <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+        <Icon name={inbound ? "arrow-down-left" : "arrow-up-right"} size={14} color={inbound ? "var(--risk-dismiss)" : "var(--grey-600)"} />
+        <div>
+          <div style={{ fontSize: "var(--text-xs)", fontWeight: 600 }}>
+            {t.transaction_date} · {t.cpy_name}
+          </div>
+          <div style={{ fontSize: "var(--text-2xs)", color: "var(--text-secondary)" }}>
+            {t.transaction_type} · {t.transaction_channel}
+          </div>
+        </div>
+      </div>
+      <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+        {flags.map((f) => (
+          <Tag key={f} tone={f === "Pattern" || f === "FATF Blacklist" ? "brand" : "neutral"}>
+            {f}
+          </Tag>
+        ))}
+        <span style={{ fontSize: "var(--text-sm)", fontWeight: 700, fontVariantNumeric: "tabular-nums", minWidth: 90, textAlign: "right" }}>
+          {inbound ? "+" : "−"}${t.amount_usd.toLocaleString()}
+        </span>
+      </div>
     </div>
   );
 }

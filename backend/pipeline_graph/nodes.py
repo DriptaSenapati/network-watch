@@ -6,6 +6,8 @@ matching heuristic, or a graph-construction rule.
 """
 from __future__ import annotations
 
+from datetime import datetime, timezone
+
 from backend.config import load_scoring_config
 from backend.datastore import repository
 from backend.models.base import Case, Customer
@@ -18,7 +20,7 @@ from backend.modules.entity_consolidation.consolidate import (
     build_txn_to_entity_map,
     resolve_mentions,
 )
-from backend.modules.network_construction.build import build_network
+from backend.modules.network_construction.build import _annotate_deeper_risk, build_network, expand_entity_history
 from backend.modules.network_intelligence.assemble import assemble_dossier, build_network_summary
 from backend.modules.pattern_detection.detect import detect_patterns
 
@@ -102,6 +104,8 @@ def pattern_detection_node(state: PipelineState) -> dict:
         customer.full_name, alerts, window_start, pattern_weights,
         correspondent_legs=state["correspondent_transactions"],
         correspondent_party_to_entity=correspondent_party_to_entity,
+        circular_flow_max_cycle_len=config.circular_flow_max_cycle_len,
+        circular_flow_max_span_days=config.circular_flow_max_span_days,
     )
     repository.delete_patterns_and_bridges_for_case(state["case_id"])
     for pattern in patterns:
@@ -143,8 +147,14 @@ def network_construction_node(state: PipelineState) -> dict:
     correspondent_party_to_entity = build_correspondent_party_entity_map(
         state["correspondent_transactions"], state["canonical_entities"]
     )
+    window_start, window_end = compute_lookback_window(case.dra_trigger_date, config.history_lookback_months)
+    # Deep expansion (hop 3+) needs to resolve mentions against the FULL persistent
+    # registry, not just this case's own narrowed set — the whole point (per
+    # CLAUDE.md's cross-case linkage design) is that a deep-hop counterparty may
+    # already be a known entity from a different case.
+    full_entity_registry = repository.list_canonical_entities()
 
-    nodes, edges = build_network(
+    nodes, edges, deep_entities, deep_enrichment = build_network(
         case, customer, state["transactions"], state["canonical_entities"], txn_to_entity,
         state["enrichment"], state["patterns"], alerts, config,
         hop2_transactions_by_entity=hop2_txns_by_entity,
@@ -153,6 +163,12 @@ def network_construction_node(state: PipelineState) -> dict:
         network_level_prior_links=network_level_links,
         correspondent_legs=state["correspondent_transactions"],
         correspondent_party_to_entity=correspondent_party_to_entity,
+        window_start=window_start,
+        window_end=window_end,
+        full_entity_registry=full_entity_registry,
+        fetch_customer_transactions=repository.list_transactions_for_customer,
+        fetch_transactions_by_counterparty_name=repository.list_transactions_by_counterparty_name,
+        fetch_customer=repository.get_customer,
     )
     repository.delete_graph_nodes_for_case(state["case_id"])
     repository.delete_graph_edges_for_case(state["case_id"])
@@ -160,7 +176,19 @@ def network_construction_node(state: PipelineState) -> dict:
         repository.upsert_graph_node(node)
     for edge in edges:
         repository.upsert_graph_edge(edge)
-    return {"graph_nodes": nodes, "graph_edges": edges}
+
+    result: dict = {"graph_nodes": nodes, "graph_edges": edges}
+    if deep_entities:
+        for entity in deep_entities:
+            repository.upsert_canonical_entity(entity)
+        merged_entities = {e.canonical_entity_id: e for e in state["canonical_entities"]}
+        merged_entities.update({e.canonical_entity_id: e for e in deep_entities})
+        result["canonical_entities"] = list(merged_entities.values())
+    if deep_enrichment:
+        for record in deep_enrichment.values():
+            repository.upsert_enrichment(record)
+        result["enrichment"] = {**state["enrichment"], **deep_enrichment}
+    return result
 
 
 def _internal_customers(entities) -> dict[str, Customer]:
@@ -269,23 +297,77 @@ def network_annotation_node(state: PipelineState) -> dict:
     # entity/edge detail) that no deterministic detector in modules/pattern_detection
     # caught — materialize them as real, detected_by="AI" PatternRecord rows so they
     # show up on the Patterns tab too, additive alongside the rule-detected ones.
-    ai_patterns = materialize_suggested_patterns(recommendation, list(nodes_by_id.values()), state["patterns"])
+    nodes = list(nodes_by_id.values())
+    edges = list(edges_by_id.values())
+    ai_patterns = materialize_suggested_patterns(recommendation, nodes, state["patterns"])
     for pattern in ai_patterns:
         repository.upsert_pattern(pattern)
     all_patterns = state["patterns"] + ai_patterns
 
-    network_summary = state["network_summary"]
-    if ai_patterns:
+    # Extended-history expansion for the entities the AI surfaced: participants of a
+    # pattern the deterministic detectors missed, plus any entity it flagged risky.
+    # Rule-detected participants already got this deepening in network_construction, so
+    # they're excluded here to avoid redundant queries (the helper is idempotent either
+    # way). Same 3-month pre-history deepening, same shared budget.
+    config = load_scoring_config()
+    rule_participant_ids = {eid for p in state["patterns"] for eid in p.participant_canonical_entity_ids}
+    ai_participant_ids = {eid for p in ai_patterns for eid in p.participant_canonical_entity_ids}
+    ai_risky_node_ids = {rk.node_id for rk in recommendation.risky_entities}
+    trigger_nodes = [
+        n for n in nodes
+        if n.entity_type != "SUBJECT" and n.hop >= 1 and n.canonical_entity_id
+        and n.canonical_entity_id not in rule_participant_ids
+        and (n.canonical_entity_id in ai_participant_ids or n.node_id in ai_risky_node_ids)
+    ]
+
+    grew = False
+    working_enrichment = dict(state["enrichment"])
+    ext_entities: list = []
+    subject_node = next((n for n in nodes if n.entity_type == "SUBJECT"), None)
+    if trigger_nodes and subject_node is not None:
         case = repository.get_case(state["case_id"])
-        network_summary = build_network_summary(case, list(nodes_by_id.values()), all_patterns)
+        _, window_end = compute_lookback_window(case.dra_trigger_date, config.history_lookback_months)
+        pre_node_ids = {n.node_id for n in nodes}
+        nodes_by_entity_id = {n.canonical_entity_id: n for n in nodes if n.canonical_entity_id}
+        ext_entities, _ext_enrichment = expand_entity_history(
+            state["case_id"], trigger_nodes, state["customer_id"], subject_node.node_id,
+            repository.list_canonical_entities(), working_enrichment,
+            config.pattern_participant_extra_lookback_months, window_end, edges,
+            repository.list_transactions_for_customer,
+            repository.list_transactions_by_counterparty_name,
+            repository.get_customer, config.max_deep_expansion_nodes,
+            nodes, nodes_by_entity_id, datetime.now(timezone.utc),
+        )
+        if any(n.node_id not in pre_node_ids for n in nodes):
+            grew = True
+            _annotate_deeper_risk(nodes, edges)
+            for entity in ext_entities:
+                repository.upsert_canonical_entity(entity)
+            for record in _ext_enrichment.values():
+                repository.upsert_enrichment(record)
+            for node in nodes:
+                repository.upsert_graph_node(node)
+            for edge in edges:
+                repository.upsert_graph_edge(edge)
+
+    network_summary = state["network_summary"]
+    if ai_patterns or grew:
+        case = repository.get_case(state["case_id"])
+        network_summary = build_network_summary(case, nodes, all_patterns)
         repository.upsert_case_network_summary(network_summary)
 
-    return {
-        "graph_nodes": list(nodes_by_id.values()),
-        "graph_edges": list(edges_by_id.values()),
+    result: dict = {
+        "graph_nodes": nodes,
+        "graph_edges": edges,
         "patterns": all_patterns,
         "network_summary": network_summary,
     }
+    if grew:
+        merged_entities = {e.canonical_entity_id: e for e in state["canonical_entities"]}
+        merged_entities.update({e.canonical_entity_id: e for e in ext_entities})
+        result["canonical_entities"] = list(merged_entities.values())
+        result["enrichment"] = working_enrichment
+    return result
 
 
 def sar_filing_node(state: PipelineState) -> dict:

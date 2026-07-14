@@ -32,6 +32,7 @@ from pydantic import BaseModel
 
 from backend.models.base import Alert, Case, CorrespondentTransaction, Customer, Transaction
 from backend.models.canonical_entity import CanonicalEntity
+from backend.models.copilot import ChunkEmbedding
 from backend.models.enrichment import (
     AuditTrailEntry,
     CounterpartyEnrichment,
@@ -64,6 +65,7 @@ COLLECTION_MODELS: dict[str, tuple[Type[BaseModel], str]] = {
     "ai_recommendations": (AIRecommendation, "recommendation_id"),
     "sar_filings": (SarFiling, "sar_filing_id"),
     "audit_trail": (AuditTrailEntry, "audit_id"),
+    "copilot_chunk_embeddings": (ChunkEmbedding, "embedding_id"),
 }
 
 # collection name -> non-key fields worth a plain SQL index for the lookups
@@ -81,6 +83,7 @@ SECONDARY_INDEXES: dict[str, list[str]] = {
     "ai_recommendations": ["case_id"],
     "sar_filings": ["case_id"],
     "audit_trail": ["case_id"],
+    "copilot_chunk_embeddings": ["case_id"],
 }
 
 
