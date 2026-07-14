@@ -6,6 +6,7 @@ import { listPatternsForCase } from "@/lib/db/patterns";
 import { listGraphNodesForCase } from "@/lib/db/network";
 import { listTransactionsForCase } from "@/lib/db/transactions";
 import { listAuditTrailForCase } from "@/lib/db/audit";
+import { getEntityConsolidationDetails } from "@/lib/db/consolidation";
 import { OverviewView } from "@/components/screens/OverviewView";
 
 export default async function OverviewPage({ params }: { params: Promise<{ caseId: string }> }) {
@@ -14,7 +15,7 @@ export default async function OverviewPage({ params }: { params: Promise<{ caseI
   if (!result) return null;
   const { case: caseRecord, customer } = result;
 
-  const [summary, recommendation, sarFiling, patterns, nodes, transactions, auditTrail] = await Promise.all([
+  const [summary, recommendation, sarFiling, patterns, nodes, transactions, auditTrail, consolidation] = await Promise.all([
     getCaseNetworkSummary(caseId),
     getRecommendationForCase(caseId),
     getSarFilingForCase(caseId),
@@ -22,6 +23,7 @@ export default async function OverviewPage({ params }: { params: Promise<{ caseI
     listGraphNodesForCase(caseId),
     listTransactionsForCase(caseRecord.customer_id, caseRecord.review_period_start, caseRecord.review_period_end),
     listAuditTrailForCase(caseId),
+    getEntityConsolidationDetails(caseId),
   ]);
 
   return (
@@ -36,6 +38,7 @@ export default async function OverviewPage({ params }: { params: Promise<{ caseI
       nodes={nodes}
       transactions={transactions}
       auditEntryCount={auditTrail.length}
+      consolidation={consolidation}
     />
   );
 }

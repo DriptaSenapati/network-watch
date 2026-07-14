@@ -60,8 +60,44 @@ prior_case_lookback_months: 12
 history_lookback_months: 6
 hop2_expansion_threshold: 50
 
+# Deep expansion (hop 3+): once a hop-2+ node is itself risky (sanctions/PEP/
+# internal-watchlist) or an investigator explicitly requests it, network
+# construction keeps chasing that node's own connections outward instead of
+# stopping dead at hop 2 — see network_construction/build.py::_expand_deep_network.
+# A non-risky node's branch still stops at whatever hop it was discovered at. Two
+# independent safety valves bound the recursion regardless of how long a risky
+# chain runs: a hard depth cap, and a hard cap on how many new nodes one case's
+# deep expansion may create (a hub BIC or a common counterparty name could
+# otherwise fan out combinatorially).
+max_deep_hop_depth: 6
+max_deep_expansion_nodes: 100
+
 # Network construction: a non-Tier-1 counterparty collapses into the case's "routine
 # low-value" supernode once it has transacted with the subject at least this many
 # times in the lookback window (recurring small merchants create visual clutter;
 # one-off/low-frequency counterparties don't, so they stay individually visible).
 supernode_min_txn_count: 3
+
+# Circular-flow / round-trip detection (pattern_detection/detect.py::detect_circular_flow).
+# The primary detector walks resolved canonical entities across the transactions AND
+# correspondent_transactions tables to find a directed cycle that leaves the subject
+# and structurally returns to it (SWIFT-UETR chain matching is kept only as a secondary
+# corroboration signal). These two knobs bound the cycle search: the maximum number of
+# legs a cycle may have (a hard ceiling so a dense graph can't blow up the DFS), and the
+# maximum number of days a cycle may take to close (funds that leave and return months
+# apart are ordinary business, not a round-trip).
+circular_flow_max_cycle_len: 6
+circular_flow_max_span_days: 60
+
+# Pattern-participant history expansion (network_construction/build.py::expand_entity_history).
+# Any entity that participates in a detected pattern (rule- or AI-detected), other than
+# the subject, has its OWN transactions pulled in and plotted over a widened window:
+# this many months of extra pre-history BEFORE that entity's earliest transaction already
+# visible in the case, THROUGH the end of the case's own lookback window. The extra
+# pre-history is additive on top of the current period — the current period is never
+# skipped, so a leg from the participant back to the subject that the data only recorded
+# under the participant (and so is absent from the subject's own window) is still caught.
+# This deepens the network around exactly the entities that matter without widening the
+# lookback for every routine counterparty. Bounded by the shared max_deep_expansion_nodes
+# budget above.
+pattern_participant_extra_lookback_months: 3

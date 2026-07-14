@@ -12,6 +12,7 @@ import { Select } from "@/components/forms/Select";
 import { ScoreGauge } from "@/components/domain-scoring/ScoreGauge";
 import { RiskBadge } from "@/components/domain-scoring/RiskBadge";
 import { buildCompositeNarrative } from "@/lib/scoreNarrative";
+import { HighlightedNarrative } from "@/lib/highlightNarrative";
 import { formatDateTime } from "@/lib/date";
 import type { AIRecommendationRecord, CaseNetworkSummaryRecord, PatternRecord, RiskLevel } from "@/lib/db/types";
 
@@ -132,7 +133,7 @@ export function AIInsightsView({
               </span>
             </div>
             <div style={{ fontSize: "var(--text-base)", lineHeight: "var(--leading-relaxed)", color: "var(--ink-black)" }}>
-              {buildCompositeNarrative(recommendation)}
+              <HighlightedNarrative text={buildCompositeNarrative(recommendation)} labelById={labelById} />
             </div>
             {summary && (
               <div style={{ display: "flex", gap: 16, marginTop: 10, fontSize: "var(--text-xs)", color: "var(--text-secondary)" }}>
@@ -154,7 +155,7 @@ export function AIInsightsView({
             {recommendation.key_evidence.map((e, i) => (
               <div key={i} style={{ fontSize: "var(--text-sm)", color: "var(--grey-800)", display: "flex", gap: 8 }}>
                 <span style={{ color: "var(--text-secondary)" }}>—</span>
-                {e}
+                <span><HighlightedNarrative text={e} labelById={labelById} /></span>
               </div>
             ))}
           </div>
@@ -229,7 +230,7 @@ export function AIInsightsView({
         </div>
         {narrativeOpen && (
           <p style={{ fontSize: "var(--text-sm)", lineHeight: "var(--leading-relaxed)", color: "var(--grey-800)", marginTop: 14, whiteSpace: "pre-wrap" }}>
-            {recommendation.narrative}
+            <HighlightedNarrative text={recommendation.narrative} labelById={labelById} />
           </p>
         )}
       </Card>

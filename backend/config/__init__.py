@@ -89,6 +89,11 @@ class ScoringConfig(BaseModel):
     history_lookback_months: int
     hop2_expansion_threshold: float
     supernode_min_txn_count: int
+    max_deep_hop_depth: int
+    max_deep_expansion_nodes: int
+    circular_flow_max_cycle_len: int
+    circular_flow_max_span_days: int
+    pattern_participant_extra_lookback_months: int
 
 
 @lru_cache(maxsize=1)

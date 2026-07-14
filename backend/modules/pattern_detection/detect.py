@@ -3,19 +3,29 @@ top of ingested DRA typology tags. DRA tags corroborate; they are never treated 
 ground truth on their own — every detector here independently re-derives the pattern
 from the raw transaction data, then checks whether a DRA alert corroborates it.
 
-CIRCULAR_FLOW / round-trip is detected via the SWIFT gpi UETR chain: hops of the same
-underlying payment share a UETR prefix (only the hop-sequence segment differs) as
-funds move through correspondent banks. A chain "closes" when its earliest real
-transaction leg is a debit away from the subject and its latest real transaction leg
-is a credit back to the subject — a structural check on the subject's own transaction
-directions, not the self-reported `ultimate_beneficiary` free-text field (which can
-legitimately name a different declared party while the money still structurally
-returns — itself a layering red flag, not evidence the chain didn't close).
-`correspondent_transactions` rows sharing the same UETR chain are folded in as
-corroborating intermediate hops (revealing forwarding HSBC would not otherwise see)
-but are never required to close the loop themselves, so a plain 2-leg cycle with no
-correspondent data still fires correctly. This generalizes to any chain length — it
-is not hardcoded to a specific counterparty pair.
+CIRCULAR_FLOW / round-trip is detected **entity-wise** (primary): funds are followed
+as directed transfers between resolved canonical entities — across BOTH the
+`transactions` table (subject legs, direction from debit_credit_indicator) and the
+`correspondent_transactions` table (an intermediate originator->beneficiary hop HSBC
+would not otherwise see) — and a cycle is any directed path that leaves the subject and
+returns to it, flowing forward in time, within `circular_flow_max_span_days` and
+`circular_flow_max_cycle_len` legs. Money-laundering layering is definitionally
+re-originated as separate payments at each hop (specifically to break the paper trail),
+so a shared payment identifier cannot be relied on to stitch the hops together — the
+entity graph can. To keep this from firing on ordinary two-way business (a payment and
+its refund), an entity-wise cycle must contain at least one inter-party hop (an edge
+between two non-subject entities), the hallmark of layering; C002's Crestline->Bluepeak
+correspondent leg supplies exactly that.
+
+The SWIFT gpi UETR chain is kept as a **secondary** corroboration signal only: hops of
+one payment's own correspondent-bank routing share a UETR prefix (only the hop-sequence
+segment differs). A UETR chain "closes" when its earliest transaction leg is a debit
+away from the subject and its latest is a credit back — the same structural check as
+before. A UETR-derived cycle is emitted only when it isn't already covered by an
+entity-wise cycle (deduped on the underlying leg-id set); an entity-wise cycle that a
+UETR chain also spans is noted as UETR-corroborated. This still catches the narrow case
+of one payment's own convoluted multi-bank routing back to origin, without depending on
+the (real-world-fragile) assumption that separate layering payments share an identifier.
 
 STRUCTURING / PASS_THROUGH / MULE_FAN_IN are simpler heuristics gated on
 `high_value_flag` so ordinary low-value retail/living-expense activity (refunds,
@@ -42,6 +52,10 @@ from backend.models.enrichment import PatternTransactionBridge
 from backend.models.pattern import PatternRecord
 
 
+_SUBJECT_SENTINEL = "__SUBJECT__"
+_MAX_CIRCULAR_CYCLES = 64  # defensive ceiling on how many distinct cycles we enumerate
+
+
 class _ChainLeg(NamedTuple):
     leg_kind: str  # "TRANSACTION" | "CORRESPONDENT_LEG"
     id: str
@@ -52,6 +66,31 @@ class _ChainLeg(NamedTuple):
     is_subject_debit: bool
     is_subject_credit: bool
     entity_ids: list[str]
+
+
+class _TransferEdge(NamedTuple):
+    """One directed money movement between two nodes of the entity graph. A node is
+    either a canonical_entity_id or the subject sentinel. Drawn from both the
+    transactions table (a subject leg — direction from debit/credit) and the
+    correspondent_transactions table (an intermediate originator->beneficiary hop)."""
+    source: str
+    target: str
+    date: date
+    amount_usd: float
+    leg_kind: str  # "TRANSACTION" | "CORRESPONDENT_LEG"
+    leg_id: str    # transaction_id or correspondent_txn_id
+    display_name: str
+
+
+class _CycleLeg(NamedTuple):
+    """A normalized leg of a detected cycle — the common shape both the entity-wise
+    and UETR paths reduce to, so PatternRecord/bridge emission is written once."""
+    leg_id: str
+    leg_kind: str
+    display_name: str
+    date: date
+    amount_usd: float
+    entity_ids: list[str]  # the non-subject canonical entities this leg touches
 
 
 def _uetr_chain_key(uetr: str) -> str:
@@ -71,31 +110,113 @@ def _role_for_position(index: int, total: int) -> str:
     return "Continuation"
 
 
-def detect_circular_flow(
-    case_id: str,
+def _build_transfer_edges(
     transactions: list[Transaction],
     txn_to_entity: dict[str, str],
-    subject_name: str,
-    alerts: list[Alert],
-    pattern_weight: float,
-    correspondent_legs: Optional[list[CorrespondentTransaction]] = None,
-    correspondent_party_to_entity: Optional[dict[str, str]] = None,
-    now: Optional[datetime] = None,
-) -> tuple[list[PatternRecord], list[PatternTransactionBridge]]:
-    now = now or datetime.now(timezone.utc)
-    correspondent_legs = correspondent_legs or []
-    correspondent_party_to_entity = correspondent_party_to_entity or {}
+    correspondent_legs: list[CorrespondentTransaction],
+    correspondent_party_to_entity: dict[str, str],
+) -> list[_TransferEdge]:
+    edges: list[_TransferEdge] = []
+    for t in transactions:
+        eid = txn_to_entity.get(t.transaction_id)
+        if not eid:
+            continue  # unresolved counterparty — can't place it in the entity graph
+        if t.debit_credit_indicator == "D":
+            source, target = _SUBJECT_SENTINEL, eid
+        elif t.debit_credit_indicator == "C":
+            source, target = eid, _SUBJECT_SENTINEL
+        else:
+            continue
+        edges.append(_TransferEdge(
+            source, target, t.transaction_date, t.amount_usd, "TRANSACTION",
+            t.transaction_id, t.cpy_name,
+        ))
+    for leg in correspondent_legs:
+        origin_eid = correspondent_party_to_entity.get(f"{leg.correspondent_txn_id}:ORIGINATOR")
+        benef_eid = correspondent_party_to_entity.get(f"{leg.correspondent_txn_id}:BENEFICIARY")
+        if not origin_eid or not benef_eid or origin_eid == benef_eid:
+            continue  # entity consolidation couldn't resolve one side, or a self-loop
+        edges.append(_TransferEdge(
+            origin_eid, benef_eid, leg.transaction_date, leg.amount_usd, "CORRESPONDENT_LEG",
+            leg.correspondent_txn_id,
+            f"{leg.originator_name} -> {leg.beneficiary_name} (correspondent leg)",
+        ))
+    return edges
 
+
+def _edge_to_cycle_leg(e: _TransferEdge) -> _CycleLeg:
+    return _CycleLeg(
+        leg_id=e.leg_id, leg_kind=e.leg_kind, display_name=e.display_name, date=e.date,
+        amount_usd=e.amount_usd,
+        entity_ids=[x for x in (e.source, e.target) if x != _SUBJECT_SENTINEL],
+    )
+
+
+def _find_entity_cycles(
+    edges: list[_TransferEdge], max_cycle_len: int, max_span_days: int,
+) -> list[list[_CycleLeg]]:
+    """Directed cycle search from the subject sentinel: every simple path that leaves
+    the subject and returns to it, flowing forward in time (each hop's date >= the
+    previous hop's), within max_span_days and max_cycle_len legs, and containing at
+    least one inter-party hop (an edge between two non-subject entities) so ordinary
+    pay-then-refund two-way business can't fire. Bounded by the simple-path constraint
+    (no intermediary entity revisited), the length/span limits, and a hard cycle cap."""
+    adjacency: dict[str, list[_TransferEdge]] = {}
+    for e in edges:
+        if e.source == e.target:
+            continue
+        adjacency.setdefault(e.source, []).append(e)
+
+    cycles: list[list[_CycleLeg]] = []
+    seen_signatures: set[frozenset] = set()
+
+    def dfs(node: str, path: list[_TransferEdge], visited_entities: set[str]) -> None:
+        if len(cycles) >= _MAX_CIRCULAR_CYCLES:
+            return
+        if path and node == _SUBJECT_SENTINEL:
+            has_interparty_hop = any(
+                e.source != _SUBJECT_SENTINEL and e.target != _SUBJECT_SENTINEL for e in path
+            )
+            if len(path) >= 2 and has_interparty_hop:
+                signature = frozenset(e.leg_id for e in path)
+                if signature not in seen_signatures:
+                    seen_signatures.add(signature)
+                    cycles.append([_edge_to_cycle_leg(e) for e in path])
+            return  # a cycle ends at the subject; don't extend past the close
+        if len(path) >= max_cycle_len:
+            return
+        first_date = path[0].date if path else None
+        last_date = path[-1].date if path else None
+        for e in adjacency.get(node, []):
+            if last_date is not None and e.date < last_date:
+                continue  # funds must flow forward in time
+            if first_date is not None and (e.date - first_date).days > max_span_days:
+                continue
+            nxt = e.target
+            if nxt != _SUBJECT_SENTINEL and nxt in visited_entities:
+                continue  # keep it a simple path — don't revisit an intermediary
+            next_visited = visited_entities if nxt == _SUBJECT_SENTINEL else visited_entities | {nxt}
+            dfs(nxt, path + [e], next_visited)
+
+    dfs(_SUBJECT_SENTINEL, [], set())
+    return cycles
+
+
+def _find_uetr_cycles(
+    transactions: list[Transaction],
+    txn_to_entity: dict[str, str],
+    correspondent_legs: list[CorrespondentTransaction],
+    correspondent_party_to_entity: dict[str, str],
+) -> list[list[_CycleLeg]]:
+    """Secondary signal: group legs by masked SWIFT-UETR chain key; a chain closes when
+    its first transaction leg is a subject debit and its last is a subject credit."""
     chains: dict[str, list[_ChainLeg]] = {}
     for t in transactions:
         if t.swift_uetr:
             chains.setdefault(_uetr_chain_key(t.swift_uetr), []).append(_ChainLeg(
-                leg_kind="TRANSACTION",
-                id=t.transaction_id,
-                sort_key=(t.transaction_date, t.transaction_time),
-                date=t.transaction_date,
-                amount_usd=t.amount_usd,
-                display_name=t.cpy_name,
+                leg_kind="TRANSACTION", id=t.transaction_id,
+                sort_key=(t.transaction_date, t.transaction_time), date=t.transaction_date,
+                amount_usd=t.amount_usd, display_name=t.cpy_name,
                 is_subject_debit=t.debit_credit_indicator == "D",
                 is_subject_credit=t.debit_credit_indicator == "C",
                 entity_ids=[txn_to_entity[t.transaction_id]] if t.transaction_id in txn_to_entity else [],
@@ -107,75 +228,129 @@ def detect_circular_flow(
                 correspondent_party_to_entity.get(f"{leg.correspondent_txn_id}:BENEFICIARY"),
             ]
             chains.setdefault(_uetr_chain_key(leg.swift_uetr), []).append(_ChainLeg(
-                leg_kind="CORRESPONDENT_LEG",
-                id=leg.correspondent_txn_id,
-                sort_key=(leg.transaction_date, time.min),
-                date=leg.transaction_date,
+                leg_kind="CORRESPONDENT_LEG", id=leg.correspondent_txn_id,
+                sort_key=(leg.transaction_date, time.min), date=leg.transaction_date,
                 amount_usd=leg.amount_usd,
                 display_name=f"{leg.originator_name} -> {leg.beneficiary_name} (correspondent leg)",
-                is_subject_debit=False,
-                is_subject_credit=False,
+                is_subject_debit=False, is_subject_credit=False,
                 entity_ids=[eid for eid in entity_ids if eid],
             ))
+
+    cycles: list[list[_CycleLeg]] = []
+    for legs in chains.values():
+        legs_sorted = sorted(legs, key=lambda leg: leg.sort_key)
+        txn_legs = [leg for leg in legs_sorted if leg.leg_kind == "TRANSACTION"]
+        if len(txn_legs) < 2 or not txn_legs[0].is_subject_debit or not txn_legs[-1].is_subject_credit:
+            continue  # doesn't structurally close back to the subject
+        cycles.append([
+            _CycleLeg(leg_id=leg.id, leg_kind=leg.leg_kind, display_name=leg.display_name,
+                      date=leg.date, amount_usd=leg.amount_usd, entity_ids=list(leg.entity_ids))
+            for leg in legs_sorted
+        ])
+    return cycles
+
+
+def _emit_cycle(
+    case_id: str, subject_name: str, legs: list[_CycleLeg], alerts: list[Alert],
+    pattern_weight: float, detection_method: str, uetr_corroborated: bool, now: datetime,
+) -> tuple[PatternRecord, list[PatternTransactionBridge]]:
+    first_leg, final_leg = legs[0], legs[-1]
+    value_decay = (
+        (first_leg.amount_usd - final_leg.amount_usd) / first_leg.amount_usd
+        if first_leg.amount_usd else None
+    )
+    span_days = (final_leg.date - first_leg.date).days
+    participant_entity_ids = sorted({eid for leg in legs for eid in leg.entity_ids})
+    transaction_ids = [leg.leg_id for leg in legs if leg.leg_kind == "TRANSACTION"]
+    correspondent_txn_ids = [leg.leg_id for leg in legs if leg.leg_kind == "CORRESPONDENT_LEG"]
+
+    matched_alerts = [
+        a for a in alerts
+        if a.transaction_id in transaction_ids
+        and a.alert_type
+        and any(k in a.alert_type.lower() for k in ("round-trip", "layering", "circular"))
+    ]
+
+    decay_str = f"{value_decay:.2%}" if value_decay is not None else "n/a"
+    chain_desc = " -> ".join([subject_name] + [leg.display_name for leg in legs])
+    method_note = "entity flow" if detection_method == "ENTITY" else "SWIFT UETR chain"
+    corroboration = " (UETR-corroborated)" if uetr_corroborated else ""
+    pattern_id = f"PAT-{uuid.uuid4().hex[:12].upper()}"
+
+    pattern = PatternRecord(
+        pattern_id=pattern_id, case_id=case_id, pattern_type="CIRCULAR_FLOW",
+        pattern_weight=pattern_weight, participant_canonical_entity_ids=participant_entity_ids,
+        transaction_ids=transaction_ids, correspondent_txn_ids=correspondent_txn_ids,
+        description=(
+            f"{len(legs)}-leg circular flow closing within {span_days} days via "
+            f"{method_note}{corroboration}, value decay {decay_str}: {chain_desc}"
+        ),
+        dra_corroborated=bool(matched_alerts),
+        dra_alert_ids=[a.alert_id for a in matched_alerts],
+        dra_score=(max(a.alert_score for a in matched_alerts) / 100.0) if matched_alerts else None,
+        detected_at=now,
+    )
+    bridges = [
+        PatternTransactionBridge(
+            bridge_id=f"BRG-{uuid.uuid4().hex[:12].upper()}", pattern_id=pattern_id,
+            transaction_id=leg.leg_id, role=_role_for_position(i, len(legs)),
+            sequence_order=i, leg_kind=leg.leg_kind,
+        )
+        for i, leg in enumerate(legs)
+    ]
+    return pattern, bridges
+
+
+def detect_circular_flow(
+    case_id: str,
+    transactions: list[Transaction],
+    txn_to_entity: dict[str, str],
+    subject_name: str,
+    alerts: list[Alert],
+    pattern_weight: float,
+    correspondent_legs: Optional[list[CorrespondentTransaction]] = None,
+    correspondent_party_to_entity: Optional[dict[str, str]] = None,
+    now: Optional[datetime] = None,
+    max_cycle_len: int = 6,
+    max_span_days: int = 60,
+) -> tuple[list[PatternRecord], list[PatternTransactionBridge]]:
+    """Primary: entity-wise directed cycle search. Secondary: SWIFT-UETR chain matching,
+    emitted only for cycles the entity-wise pass didn't already cover. An entity-wise
+    cycle that a UETR chain also spans is flagged UETR-corroborated."""
+    now = now or datetime.now(timezone.utc)
+    correspondent_legs = correspondent_legs or []
+    correspondent_party_to_entity = correspondent_party_to_entity or {}
+
+    transfer_edges = _build_transfer_edges(
+        transactions, txn_to_entity, correspondent_legs, correspondent_party_to_entity,
+    )
+    entity_cycles = _find_entity_cycles(transfer_edges, max_cycle_len, max_span_days)
+    uetr_cycles = _find_uetr_cycles(
+        transactions, txn_to_entity, correspondent_legs, correspondent_party_to_entity,
+    )
+
+    entity_signatures = [frozenset(leg.leg_id for leg in c) for c in entity_cycles]
+    uetr_signatures = [frozenset(leg.leg_id for leg in c) for c in uetr_cycles]
 
     patterns: list[PatternRecord] = []
     bridges: list[PatternTransactionBridge] = []
 
-    for chain_key, legs in chains.items():
-        legs_sorted = sorted(legs, key=lambda leg: leg.sort_key)
-        txn_legs = [leg for leg in legs_sorted if leg.leg_kind == "TRANSACTION"]
-        if len(txn_legs) < 2 or not txn_legs[0].is_subject_debit or not txn_legs[-1].is_subject_credit:
-            continue  # doesn't structurally close back to the subject — not a circular flow
-
-        first_leg = legs_sorted[0]
-        final_leg = legs_sorted[-1]
-        value_decay = (
-            (first_leg.amount_usd - final_leg.amount_usd) / first_leg.amount_usd
-            if first_leg.amount_usd else None
+    for legs, sig in zip(entity_cycles, entity_signatures):
+        corroborated = any(sig <= us or us <= sig for us in uetr_signatures)
+        pattern, cycle_bridges = _emit_cycle(
+            case_id, subject_name, legs, alerts, pattern_weight, "ENTITY", corroborated, now,
         )
-        span_days = (final_leg.date - first_leg.date).days
+        patterns.append(pattern)
+        bridges.extend(cycle_bridges)
 
-        participant_entity_ids = sorted({eid for leg in legs_sorted for eid in leg.entity_ids})
-        transaction_ids = [leg.id for leg in legs_sorted if leg.leg_kind == "TRANSACTION"]
-        correspondent_txn_ids = [leg.id for leg in legs_sorted if leg.leg_kind == "CORRESPONDENT_LEG"]
-
-        matched_alerts = [
-            a for a in alerts
-            if a.transaction_id in transaction_ids
-            and any(k in a.alert_type.lower() for k in ("round-trip", "layering", "circular"))
-        ]
-
-        decay_str = f"{value_decay:.2%}" if value_decay is not None else "n/a"
-        chain_desc = " -> ".join([subject_name] + [leg.display_name for leg in legs_sorted])
-        pattern_id = f"PAT-{uuid.uuid4().hex[:12].upper()}"
-
-        patterns.append(PatternRecord(
-            pattern_id=pattern_id,
-            case_id=case_id,
-            pattern_type="CIRCULAR_FLOW",
-            pattern_weight=pattern_weight,
-            participant_canonical_entity_ids=participant_entity_ids,
-            transaction_ids=transaction_ids,
-            correspondent_txn_ids=correspondent_txn_ids,
-            description=(
-                f"{len(legs_sorted)}-leg circular flow closing within {span_days} days "
-                f"via SWIFT UETR chain, value decay {decay_str}: {chain_desc}"
-            ),
-            dra_corroborated=bool(matched_alerts),
-            dra_alert_ids=[a.alert_id for a in matched_alerts],
-            dra_score=(max(a.alert_score for a in matched_alerts) / 100.0) if matched_alerts else None,
-            detected_at=now,
-        ))
-
-        for i, leg in enumerate(legs_sorted):
-            bridges.append(PatternTransactionBridge(
-                bridge_id=f"BRG-{uuid.uuid4().hex[:12].upper()}",
-                pattern_id=pattern_id,
-                transaction_id=leg.id,
-                role=_role_for_position(i, len(legs_sorted)),
-                sequence_order=i,
-                leg_kind=leg.leg_kind,
-            ))
+    for legs, usig in zip(uetr_cycles, uetr_signatures):
+        if any(usig <= esig for esig in entity_signatures):
+            continue  # the entity-wise pass already reported this cycle
+        pattern, cycle_bridges = _emit_cycle(
+            case_id, subject_name, legs, alerts, pattern_weight, "UETR", False, now,
+        )
+        patterns.append(pattern)
+        bridges.extend(cycle_bridges)
 
     return patterns, bridges
 
@@ -393,6 +568,8 @@ def detect_patterns(
     correspondent_legs: Optional[list[CorrespondentTransaction]] = None,
     correspondent_party_to_entity: Optional[dict[str, str]] = None,
     now: Optional[datetime] = None,
+    circular_flow_max_cycle_len: int = 6,
+    circular_flow_max_span_days: int = 60,
 ) -> tuple[list[PatternRecord], list[PatternTransactionBridge]]:
     """Runs every detector and returns the combined pattern + bridge records for the case.
 
@@ -407,7 +584,8 @@ def detect_patterns(
     for patterns, bridges in (
         detect_circular_flow(
             case_id, transactions, txn_to_entity, subject_name, alerts, pattern_weights["CIRCULAR_FLOW"],
-            correspondent_legs=correspondent_legs, correspondent_party_to_entity=correspondent_party_to_entity, now=now,
+            correspondent_legs=correspondent_legs, correspondent_party_to_entity=correspondent_party_to_entity,
+            now=now, max_cycle_len=circular_flow_max_cycle_len, max_span_days=circular_flow_max_span_days,
         ),
         detect_structuring(case_id, transactions, txn_to_entity, pattern_weights["STRUCTURING"], now=now),
         detect_pass_through(case_id, transactions, txn_to_entity, pattern_weights["PASS_THROUGH"], now=now),

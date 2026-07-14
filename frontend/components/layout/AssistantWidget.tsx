@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { gsap } from "gsap";
 import { LuBrainCircuit } from "react-icons/lu";
 import { Icon } from "@/components/core/Icon";
+import { AssistantMarkdown } from "@/components/domain-graph/AssistantMarkdown";
 import { ChatBubble } from "@/components/domain-graph/ChatBubble";
 
 interface Message {
@@ -139,7 +140,7 @@ export function AssistantWidget({ caseId }: { caseId: string }) {
             )}
             {messages.map((m, i) => (
               <ChatBubble key={i} from={m.from}>
-                {m.text}
+                {m.from === "assistant" ? <AssistantMarkdown text={m.text} /> : m.text}
               </ChatBubble>
             ))}
             {asking && <ChatBubble from="assistant">Thinking…</ChatBubble>}

@@ -18,12 +18,13 @@ when decision == "SAR".
 """
 from __future__ import annotations
 
+import re
 import uuid
 from datetime import datetime, timezone
 from typing import Optional
 
 from backend.config import ScoringConfig
-from backend.llm.client import DEFAULT_MODEL, complete_structured, get_openai_client
+from backend.llm.client import DEFAULT_MODEL, complete_structured, effective_temperature, get_openai_client
 from backend.models.base import Case, Customer, Transaction
 from backend.models.dossier import CaseDossier
 from backend.models.enrichment import CounterpartyEnrichment, SarFiling
@@ -67,6 +68,18 @@ _SYSTEM_PROMPT = (
     "moderate watchlist/PEP hit, or an isolated uncorroborated pattern) and SAR for "
     "clear corroboration — a DRA-corroborated structural pattern, a hard hit "
     "(sanctions or PEP-tier1) at hop<=1, or multiple converging signals.\n\n"
+    "Write executive_summary, key_evidence, and every pattern description in plain "
+    "investigator-readable English. Never echo a raw dossier field/column name or a "
+    "field=value fragment in that prose (e.g. never write threshold_proximity_flag, "
+    "pep_flag=true, new_counterparty_flag, high_value_flag) — describe the "
+    "underlying fact in words instead (a transaction just below the reporting "
+    "threshold, a politically exposed person, a first-time counterparty, a "
+    "high-value transaction). Likewise narrate a pattern_type in prose as \"circular "
+    "flow\", \"structuring\", \"pass-through layering\", or \"mule fan-in\", never as "
+    "the raw CIRCULAR_FLOW/STRUCTURING/PASS_THROUGH/MULE_FAN_IN label. This rule is "
+    "about prose only — node_id/edge_id/pattern_type themselves stay exact in the "
+    "structured risky_entities/risky_edges/suggested_patterns fields, since those "
+    "are used for exact lookups, not read as sentences.\n\n"
     "Prior-case links each carry a case_status. Only a Closed prior case's "
     "investigator_decision is a real, final signal — treat a prior SAR/EDD there as "
     "genuine corroborating history, and a prior Dismiss there as evidence the linked "
@@ -78,15 +91,22 @@ _SYSTEM_PROMPT = (
     "The dossier's own `patterns` array lists structural patterns already caught by "
     "deterministic rule-based detectors. Separately, look at each entity's own "
     "transaction line items and each edge's transfer window yourself: if you spot a "
-    "genuine additional multi-transaction pattern (a round-trip/circular flow, "
-    "structuring, layering, pass-through, or fan-in) that is NOT already present in "
+    "genuine additional multi-transaction pattern that is NOT already present in "
     "that `patterns` array — for example because amounts/dates/counterparties "
     "structurally close a loop even though no rule flagged it — report it in "
-    "`suggested_patterns`, but ONLY if it genuinely fits one of the four known "
-    "categories: CIRCULAR_FLOW, STRUCTURING, PASS_THROUGH, or MULE_FAN_IN. Give it "
-    "that pattern_type, a description grounded strictly in the dossier's facts, and "
-    "the node_id of every entity that participates. Never invent a new category — "
-    "if what you're seeing doesn't cleanly fit one of those four, leave it out. "
+    "`suggested_patterns`. When it fits one of the four known categories — "
+    "CIRCULAR_FLOW, STRUCTURING, PASS_THROUGH, or MULE_FAN_IN — use that "
+    "pattern_type. When you see a genuine, risk-relevant multi-transaction scheme "
+    "that fits NONE of those four, report it with pattern_type \"NOVEL\" and coin a "
+    "short descriptive UPPER_SNAKE_CASE name for it in `novel_pattern_label` (e.g. "
+    "RAPID_FUNNEL_OUT, PEP_PAYMENT_FROM_LAYERED_PROCEEDS). A NOVEL pattern must "
+    "meet a high bar: it must be structural, span multiple transactions, and be "
+    "grounded strictly in the dossier's amounts, dates, and counterparties — a "
+    "single suspicious transaction, a bare watchlist flag, or a restatement of a "
+    "pattern already listed (under any type) never qualifies; flag those through "
+    "`risky_entities`/`risky_edges` instead. In every case give a description "
+    "grounded strictly in the dossier's facts and the node_id of every entity that "
+    "participates. "
     "A `CROSS_CASE` entry in the dossier's `patterns` array only means some of "
     "these entities were already seen in another case's network — it is NOT a "
     "structural finding about how money moved in THIS case, so it never counts as "
@@ -96,11 +116,12 @@ _SYSTEM_PROMPT = (
     "don't re-report a CIRCULAR_FLOW that's already in the dossier as CIRCULAR_FLOW).\n\n"
     "Mandatory self-check before you finish: re-read your own executive_summary and "
     "key_evidence. If either one describes a round-trip, circular flow, structuring, "
-    "layering, or fan-in in prose, that finding MUST also appear as a matching entry "
-    "in `suggested_patterns` (unless it's already in the dossier's own `patterns` "
-    "array under that same pattern type) — never describe a structural pattern in "
-    "prose without also structuring it there. Leave `suggested_patterns` empty only "
-    "if no such finding exists anywhere in your analysis."
+    "layering, fan-in, or any other multi-transaction scheme in prose, that finding "
+    "MUST also appear as a matching entry in `suggested_patterns` (unless it's "
+    "already in the dossier's own `patterns` array under that same pattern type) — "
+    "never describe a structural pattern in prose without also structuring it "
+    "there. Leave `suggested_patterns` empty only if no such finding exists "
+    "anywhere in your analysis."
 )
 
 
@@ -242,6 +263,18 @@ def apply_compliance_guardrail(recommendation: AIRecommendation, dossier: CaseDo
     return recommendation.model_copy(update={"decision": decision, "overrides_triggered": overrides})
 
 
+def _effective_pattern_type(sp: LLMSuggestedPattern) -> str:
+    """The pattern_type actually persisted on the PatternRecord. Known categories
+    pass through unchanged; for NOVEL, the model's coined `novel_pattern_label` is
+    sanitized to UPPER_SNAKE_CASE (falling back to NOVEL_PATTERN if it supplied
+    none) so a model-invented name can never leak arbitrary text into a field the
+    frontend renders and groups by."""
+    if sp.pattern_type != "NOVEL":
+        return sp.pattern_type
+    label = re.sub(r"[^A-Z0-9]+", "_", (sp.novel_pattern_label or "").upper()).strip("_")
+    return label[:48] or "NOVEL_PATTERN"
+
+
 def materialize_suggested_patterns(
     recommendation: AIRecommendation,
     graph_nodes: list[GraphNode],
@@ -257,14 +290,20 @@ def materialize_suggested_patterns(
     Code-level backstop, not just a prompt instruction: any suggested pattern whose
     type was already caught by a deterministic rule detector is dropped here even if
     the LLM's own "don't duplicate" instruction fails — the rule-based finding always
-    wins, the AI-suggested one is redundant by definition once both agree on the type."""
+    wins, the AI-suggested one is redundant by definition once both agree on the type.
+    The check runs on the *effective* type (NOVEL resolved through its sanitized
+    label), so mislabeling a known typology as "novel" (e.g. novel_pattern_label
+    CIRCULAR_FLOW) can't sneak past it either, and duplicate suggestions within one
+    response collapse to the first."""
     now = now or datetime.now(timezone.utc)
-    already_rule_detected_types = {p.pattern_type for p in existing_patterns}
+    seen_types = {p.pattern_type for p in existing_patterns}
     node_by_id = {n.node_id: n for n in graph_nodes}
     records: list[PatternRecord] = []
     for sp in recommendation.suggested_patterns:
-        if sp.pattern_type in already_rule_detected_types:
+        effective_type = _effective_pattern_type(sp)
+        if effective_type in seen_types:
             continue
+        seen_types.add(effective_type)
         participant_entity_ids = sorted({
             node_by_id[nid].canonical_entity_id
             for nid in sp.node_ids
@@ -273,7 +312,7 @@ def materialize_suggested_patterns(
         records.append(PatternRecord(
             pattern_id=f"PAT-AI-{uuid.uuid4().hex[:12].upper()}",
             case_id=recommendation.case_id,
-            pattern_type=sp.pattern_type,
+            pattern_type=effective_type,
             pattern_weight=0.0,  # not fed into the fallback engine's structure-score formula
             participant_canonical_entity_ids=participant_entity_ids,
             participant_node_ids=sp.node_ids,
@@ -314,7 +353,7 @@ def make_assessment(
         try:
             decision = run_llm_assessment(dossier, client)
             model_used = DEFAULT_MODEL
-            temperature = 0.0
+            temperature = effective_temperature(DEFAULT_MODEL)
         except Exception:
             decision = None
 
@@ -365,7 +404,7 @@ def build_sar_filing(
     supporting_transaction_ids = sorted({tid for p in patterns for tid in p.transaction_ids})
     supporting_entity_ids = sorted(
         {eid for p in patterns for eid in p.participant_canonical_entity_ids}
-        | {re.canonical_entity_id for re in recommendation.risky_entities if re.canonical_entity_id}
+        | {entity.canonical_entity_id for entity in recommendation.risky_entities if entity.canonical_entity_id}
     )
 
     narrative = (

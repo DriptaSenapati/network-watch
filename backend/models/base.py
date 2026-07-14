@@ -16,7 +16,11 @@ class Case(BaseModel):
     customer_id: str
     case_reference: str
     case_type: str
-    case_subtype: str
+    # The current CASES.xlsx sheet leaves this blank on at least one row (a real
+    # gap in the source data, not a pipeline defect) — relaxed to nullable rather
+    # than fabricating a typology label, same precedent as customer_lifetime_cases/
+    # customer_lifetime_sars below.
+    case_subtype: Optional[str] = None
     case_source: str
     case_priority: str
     case_jurisdiction: str
@@ -181,19 +185,23 @@ class Alert(BaseModel):
     case_id: str
     customer_id: str
     transaction_id: str
-    alert_type: str
+    # ALERTS.xlsx leaves these blank on at least one row (a real gap in the source
+    # data) — relaxed to nullable rather than fabricating text, same precedent as
+    # Case.case_subtype. Consumers that call .lower() on alert_type (pattern
+    # detection's DRA-corroboration match) must None-guard first.
+    alert_type: Optional[str] = None
     alert_source: str
     alert_status: str
     alert_score: int
     alert_date: date
-    alert_narrative: str
+    alert_narrative: Optional[str] = None
     transaction_amount: float
     transaction_currency: str
     transaction_date: date
     counterparty_name: str
     counterparty_country: str
     rule_id: str
-    rule_description: str
+    rule_description: Optional[str] = None
     created_at: datetime
 
 

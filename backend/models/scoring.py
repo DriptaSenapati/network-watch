@@ -126,11 +126,19 @@ class LLMSuggestedPattern(BaseModel):
     ai_risk_assessment/assess.py::materialize_suggested_patterns, so it still
     surfaces on the Patterns tab rather than being visible only in the narrative."""
 
-    # Closed to the same categories the rule-based detectors know about — the AI
-    # only ever tries to catch a known pattern type the deterministic detector
-    # missed, never invents a new category. CROSS_CASE is deliberately excluded:
-    # it's a registry-lookup proxy, not a narratively-spotted structural pattern.
-    pattern_type: Literal["CIRCULAR_FLOW", "STRUCTURING", "PASS_THROUGH", "MULE_FAN_IN"]
+    # The four known categories match the rule-based detectors; "NOVEL" is the
+    # explicit escape hatch for a genuine multi-transaction scheme that fits none
+    # of them — the model must then name it via `novel_pattern_label`. Kept as a
+    # Literal (not an open str) so the model either picks a known type or
+    # consciously declares novelty — it can never free-type the category field.
+    # CROSS_CASE is deliberately excluded: it's a registry-lookup proxy, not a
+    # narratively-spotted structural pattern.
+    pattern_type: Literal["CIRCULAR_FLOW", "STRUCTURING", "PASS_THROUGH", "MULE_FAN_IN", "NOVEL"]
+    # Only meaningful when pattern_type == "NOVEL": a short descriptive
+    # UPPER_SNAKE_CASE name the model coins for the scheme (e.g.
+    # RAPID_FUNNEL_OUT). Sanitized into the persisted PatternRecord.pattern_type
+    # by materialize_suggested_patterns; ignored for the four known types.
+    novel_pattern_label: str | None = None
     description: str
     node_ids: list[str]  # participating entities' node_id, from the dossier
     transaction_ids: list[str] = []  # underlying transaction/correspondent-leg ids, if identifiable
@@ -177,8 +185,10 @@ class AIRecommendation(BaseModel):
     risky_edges: list[LLMRiskyEdge]
     suggested_patterns: list[LLMSuggestedPattern] = []
     model_used: str
-    temperature: float  # always 0.0 for the LLM path; -1.0 for the deterministic
-    # fallback engine (no temperature concept applies, but the field must be
-    # unambiguous about "not the LLM path").
+    temperature: float  # the LLM path's effective temperature (0.0, or 1.0 for
+    # GPT-5-family models that reject an explicit temperature — see
+    # llm/client.py::effective_temperature); -1.0 for the deterministic fallback
+    # engine (no temperature concept applies, but the field must be unambiguous
+    # about "not the LLM path").
     overrides_triggered: list[str] = []
     created_at: datetime
